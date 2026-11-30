@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import math
 import os
 import time
 import urllib.error
@@ -29,11 +30,13 @@ from .. import schema as SCHEMA
 BASE = "https://api.cloud.llamaindex.ai"
 TIER = "agentic_plus"
 TIERS = ("cost_effective", "agentic", "agentic_plus", "turbo")
-PARSE_TIERS = ("", "cost_effective", "agentic", "agentic_plus")
+PARSE_TIERS = ("", "fast", "cost_effective", "agentic", "agentic_plus")
 EFFORTS = ("", "max")
 _TERMINAL = {"SUCCESS", "COMPLETED", "FAILED", "ERROR", "CANCELLED"}
 _USAGE_RETRIES = 2
 _USAGE_SLEEP_S = 2
+_USAGE_HEADROOM_S = 5.0
+_EXPAND_QUERY = "expand=extract_metadata&expand=usage&expand=configuration"
 
 
 JSON_TYPE_NAMES = {str: "string", bool: "boolean", int: "integer", float: "number"}
@@ -94,11 +97,12 @@ def _req(
     key: str,
     headers: dict | None = None,
     data: bytes | None = None,
+    timeout: float = 120.0,
 ) -> dict | list:
     h = {"Authorization": f"Bearer {key}", **(headers or {})}
     req = urllib.request.Request(url, data=data, method=method, headers=h)
     try:
-        with urllib.request.urlopen(req, timeout=120) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             with adapter.reading(f"the answer to {method} {url.split('?')[0]}"):
                 return json.loads(resp.read())
     except urllib.error.HTTPError as exc:
@@ -148,26 +152,45 @@ def _dt(v: object) -> datetime | None:
     return None
 
 
-def _settle_usage(job_id: str, project_id: str, key: str, body: dict, deadline) -> dict:
-    """Read `usage` from `body`, re-polling briefly if LlamaCloud hasn't settled `usage.credits` yet. Never
-    raises on a transient usage-fetch failure: the extraction is already paid for."""
-    with adapter.reading("the job's cost"):
-        usage = dict(body.get("usage") or {})
-        credits = usage.get("credits")
-    if credits is not None:
+def _finite_credits(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    val = float(value)
+    return val if math.isfinite(val) else None
+
+
+def _usage_settled(usage: dict, *, expect_extract_credits: bool) -> bool:
+    if _finite_credits(usage.get("credits")) is None:
+        return False
+    if expect_extract_credits and _finite_credits(usage.get("extract_credits")) is None:
+        return False
+    return True
+
+
+def _settle_usage(job_id: str, project_id: str, key: str, body: dict, deadline, *, expect_extract_credits: bool) -> dict:
+    """Read `usage` from `body`, re-polling briefly if LlamaCloud hasn't settled `usage.credits` (and
+    `extract_credits`) yet. Never raises or overruns `deadline`: billing metadata must not discard a completed
+    extraction."""
+    raw_usage = body.get("usage")
+    usage = dict(raw_usage) if isinstance(raw_usage, dict) else {}
+    if _usage_settled(usage, expect_extract_credits=expect_extract_credits):
         return usage
     for _ in range(_USAGE_RETRIES):
-        if deadline.remaining() <= _USAGE_SLEEP_S:
+        if deadline.remaining() <= _USAGE_SLEEP_S + _USAGE_HEADROOM_S:
             break
         time.sleep(_USAGE_SLEEP_S)
+        req_timeout = min(10.0, max(1.0, deadline.remaining() - 1.0))
         try:
-            polled = _req("GET", f"{BASE}/api/v2/extract/{job_id}?project_id={project_id}&expand=usage", key)
+            polled = _req("GET", f"{BASE}/api/v2/extract/{job_id}?project_id={project_id}&expand=usage", key, timeout=req_timeout)
             with adapter.reading("the job's cost"):
-                cand = dict(polled.get("usage") or {})
-                if cand.get("credits") is not None:
-                    return cand
+                cand_raw = polled.get("usage") if isinstance(polled, dict) else None
+                cand = dict(cand_raw) if isinstance(cand_raw, dict) else {}
+            if cand:
+                usage = cand
+            if _usage_settled(usage, expect_extract_credits=expect_extract_credits):
+                return usage
         except Exception:  # noqa: BLE001 -- billing metadata never discards a completed extraction
-            break
+            continue
     return usage
 
 
@@ -192,13 +215,13 @@ class LlamaExtract(contract.Extractor):
     parse_tier: str = dataclasses.field(
         default="",
         metadata={"choices": list(PARSE_TIERS),
-                  "help": "override the underlying v2 parse tier; '' for the extract tier's default (not valid on turbo)"})
+                  "help": "override the underlying v2 parse tier (fast, cost_effective, agentic, agentic_plus); '' for default"})
     cite_sources: bool = dataclasses.field(
         default=False,
         metadata={"help": "enable per-field source citations in extract_metadata"})
     advanced_citations: bool = dataclasses.field(
-        default=True,
-        metadata={"help": "granular bounding-box citations when cite_sources is true (not valid on turbo)"})
+        default=False,
+        metadata={"help": "granular bounding-box citations (requires cite_sources=True; not valid on turbo)"})
     confidence_scores: bool = dataclasses.field(
         default=False,
         metadata={"help": "enable per-field confidence scores in extract_metadata"})
@@ -211,12 +234,16 @@ class LlamaExtract(contract.Extractor):
             raise ValueError(f"effort must be '' or 'max'; not {self.effort!r}")
         if self.effort == "max" and self.tier != "agentic_plus":
             raise ValueError(f"effort='max' requires tier='agentic_plus'; not tier={self.tier!r}")
+        if not isinstance(self.version, str) or (self.version and not self.version.strip()):
+            raise ValueError(f"version must be '' or a non-blank version selector; not {self.version!r}")
         if self.parse_tier not in PARSE_TIERS:
             raise ValueError(f"parse_tier must be '' or one of {', '.join(PARSE_TIERS[1:])}; not {self.parse_tier!r}")
         if self.parse_tier and self.tier == "turbo":
             raise ValueError("parse_tier is not supported with tier='turbo'")
-        if self.tier == "turbo" and self.cite_sources and self.advanced_citations:
-            raise ValueError("advanced_citations is not supported with tier='turbo'; set advanced_citations=False")
+        if self.advanced_citations and not self.cite_sources:
+            raise ValueError("advanced_citations requires cite_sources=True")
+        if self.tier == "turbo" and self.advanced_citations:
+            raise ValueError("advanced_citations is not supported with tier='turbo'")
 
     def missing_keys(self) -> list[str]:
         """LLAMAPARSE_API_KEY, the key's older name, stands in for LLAMA_CLOUD_API_KEY."""
@@ -238,7 +265,7 @@ class LlamaExtract(contract.Extractor):
         if self.effort:
             cfg["effort"] = self.effort
         if self.version:
-            cfg["version"] = self.version
+            cfg["version"] = self.version.strip()
         if self.parse_tier:
             cfg["parse_tier"] = self.parse_tier
         if self.cite_sources:
@@ -250,7 +277,7 @@ class LlamaExtract(contract.Extractor):
         return cfg
 
     def extract(self, pdf: Path, schema: dict, *, timeout: float) -> adapter.Call:
-        """Uploads, submits a v2 extract job, polls it, and records billed credits from `expand=usage`."""
+        """Uploads, submits a v2 extract job, polls until terminal, then fetches metadata and billed credits."""
         deadline = adapter.Budget(timeout)
         key = os.environ.get("LLAMA_CLOUD_API_KEY") or os.environ["LLAMAPARSE_API_KEY"]
 
@@ -272,7 +299,7 @@ class LlamaExtract(contract.Extractor):
             try:
                 body = _req(
                     "GET",
-                    f"{BASE}/api/v2/extract/{job_id}?project_id={project_id}&expand=extract_metadata,usage,configuration",
+                    f"{BASE}/api/v2/extract/{job_id}?project_id={project_id}",
                     key,
                 )
             except errors.SystemFailed as exc:
@@ -292,13 +319,28 @@ class LlamaExtract(contract.Extractor):
             start, end = _dt(body.get("created_at")), _dt(body.get("updated_at"))
         if status in ("FAILED", "ERROR", "CANCELLED"):
             raise errors.SystemFailed(f"LlamaExtract {status}: {message}", status=200)
-        usage = _settle_usage(job_id, project_id, key, body, deadline)
-        credits = usage.get("credits")
+
+        # Fetch expanded metadata/usage/configuration once on completion (avoiding 150 KB schema echoes every poll).
+        if deadline.remaining() > _USAGE_HEADROOM_S:
+            try:
+                expanded = _req(
+                    "GET",
+                    f"{BASE}/api/v2/extract/{job_id}?project_id={project_id}&{_EXPAND_QUERY}",
+                    key,
+                    timeout=min(30.0, max(1.0, deadline.remaining() - 1.0)),
+                )
+                if isinstance(expanded, dict) and (expanded.get("extract_result") or expanded.get("data") or expanded.get("result")):
+                    body = expanded
+            except Exception:  # noqa: BLE001 -- keep the completed extraction if expanded metadata fetch fails
+                pass
+
+        usage = _settle_usage(job_id, project_id, key, body, deadline, expect_extract_credits=self.tier != "turbo")
+        credits = _finite_credits(usage.get("credits"))
         return adapter.Call(
             raw={**body, "usage": usage, "tier": self.tier,
                  "server_latency_s": round((end - start).total_seconds(), 2) if start and end else None},
             cost=adapter.Cost(
-                credits=credits if isinstance(credits, (int, float)) and not isinstance(credits, bool) else None,
+                credits=credits,
                 source="usage.credits" if credits is not None else None,
             ),
             job_id=job_id,
