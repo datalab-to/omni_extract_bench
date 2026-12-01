@@ -35,6 +35,10 @@ class Datalab(contract.Extractor):
                   "help": "extraction tier; the published runs use balanced and accurate"})
     base_url: str = DEFAULT_BASE_URL
     poll_interval: float = 5.0
+    skip_cache: bool = dataclasses.field(
+        default=False,
+        metadata={"help": "re-run every document instead of returning Datalab's stored answer for the same file "
+                          "and schema; on for a rerun of a dataset the account has already run"})
 
     def prepare_schema(self, schema: dict) -> dict:
         """The schema in Datalab's dialect (`dialect`)."""
@@ -57,7 +61,8 @@ class Datalab(contract.Extractor):
                         f"{base_url}/api/v1/extract",
                         files={"file": (pdf.name, fh, "application/pdf")},
                         data={"page_schema": json.dumps(schema),
-                              "extraction_mode": self.mode, "output_format": "json"})
+                              "extraction_mode": self.mode, "output_format": "json",
+                              **({"skip_cache": "true"} if self.skip_cache else {})})
                 except httpx.TransportError as exc:
                     raise contract.unreachable("the upload didn't reach Datalab", exc) from exc
             if resp.status_code != 200:
