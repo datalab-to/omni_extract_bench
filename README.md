@@ -332,6 +332,10 @@ used. The other columns are the share of addresses that fell short in each way, 
 uv run --group test --extra benchmark pytest -n auto
 ```
 
+## Community
+
+Join the [Datalab Slack community](https://www.datalab.to/community?utm_source=gh-omni_extract_bench&utm_medium=readme) to ask questions, share what you're building and hear about new releases. Report bugs and request features in [GitHub issues](https://github.com/datalab-to/omni_extract_bench/issues).
+
 ## License
 
 Apache 2.0, see [`LICENSE`](https://github.com/datalab-to/omni_extract_bench/blob/main/LICENSE). All code here is
