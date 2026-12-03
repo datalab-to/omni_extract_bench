@@ -52,6 +52,7 @@ test = [
 [project.urls]
 Homepage = "https://github.com/datalab-to/omni_extract_bench"
 Datalab = "https://datalab.to"
+Community = "https://www.datalab.to/community?utm_source=pypi-omni-extract-bench&utm_medium=project-urls"
 
 [project.scripts]
 # `oeb` is the one to type; the long name stays so the package and its command match.
