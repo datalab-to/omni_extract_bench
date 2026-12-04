@@ -13,7 +13,7 @@ from . import contract
 
 # Vendor SDKs are checked once, at import: one message naming the extra, not a failure hours into a run.
 try:
-    from .providers import azure_cu, datalab, extend, llamaextract, llm_single_shot, mistral, reducto
+    from .providers import azure_cu, claude_code, datalab, extend, llamaextract, llm_single_shot, mistral, reducto
 except ImportError as exc:
     if (exc.name or "").startswith(__name__.split(".")[0]):
         raise
@@ -23,7 +23,8 @@ except ImportError as exc:
 
 ENTRY_POINT_GROUP = "omni_extract_bench.adapters"
 SHIPPED: tuple[type[contract.Extractor], ...] = (
-    datalab.Datalab, mistral.Mistral, reducto.Reducto, extend.Extend, llamaextract.LlamaExtract, azure_cu.AzureCU)
+    datalab.Datalab, mistral.Mistral, reducto.Reducto, extend.Extend, llamaextract.LlamaExtract,
+    azure_cu.AzureCU, claude_code.ClaudeCode)
 LLM = llm_single_shot.LLMSingleShot
 
 
