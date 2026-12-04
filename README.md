@@ -320,12 +320,12 @@ Dataset and per-document results parquet: [`datalab-to/omni_extract_bench`](http
 | LlamaExtract | Agentic Plus | $89.28 | 92.82 | 99.2% | 3.07 | 2.75 | 0.96 | 0.41 | 0.00 |
 | LlamaExtract | Agentic | $37.50 | 92.26 | 98.7% | 3.10 | 3.04 | 0.90 | 0.71 | 0.00 |
 | Claude Code | Haiku 5.5 | $1.68 | 91.69 | 97.7% | 2.90 | 4.21 | 0.57 | 0.53 | 0.10 |
-| Codex | GPT-6 Luna | $1.12 | 90.79 | 99.5% | 3.62 | 3.96 | 0.58 | 0.87 | 0.17 |
+| Codex | GPT-6 Luna (medium) | $1.12 | 90.79 | 99.5% | 3.62 | 3.96 | 0.58 | 0.87 | 0.17 |
 | Reducto | Extract v4 | $20.00 | 75.76 | 95.8% | 3.23 | 19.63 | 0.80 | 0.58 | 0.00 |
 
 ### ExtractBenchPro-Flat (100 documents, 2,622 pages)
 
-Dataset and per-document results parquet: [`datalab-to/extractbenchpro-flat`](https://huggingface.co/datasets/datalab-to/extractbenchpro-flat).
+Dataset and per-document results parquet: [`datalab-to/extractbenchpro-flat`](https://huggingface.co/datasets/datalab-to/extractbenchpro-flat). Derived from LlamaIndex's ExtractBench Pro by replacing derived arithmetic and aggregation fields with the printed fields they depend on so every schema field asks for a value shown on the page.
 
 | system | setting | USD / 1k pages | accuracy | coverage | misread | unfound | fabricated | invented item | invented field |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -336,9 +336,20 @@ Dataset and per-document results parquet: [`datalab-to/extractbenchpro-flat`](ht
 | Datalab | Lumen Extract balanced | $3.75 ($5 list) | 85.84 | 100.0% | 3.84 | 9.05 | 0.20 | 1.06 | 0.02 |
 | LlamaExtract | Agentic | $37.50 | 85.24 | 95.0% | 5.97 | 8.54 | 0.08 | 0.18 | 0.00 |
 | Reducto | Deep Extract v3 | $40.00 | 83.45 | 100.0% | 5.01 | 9.95 | 0.13 | 1.47 | 0.00 |
-| Codex | GPT-6 Luna | $4.49 | 76.67 | 98.0% | 9.08 | 13.02 | 0.33 | 0.89 | 0.01 |
+| Codex | GPT-6 Luna (medium) | $4.49 | 76.67 | 98.0% | 9.08 | 13.02 | 0.33 | 0.89 | 0.01 |
 | Claude Code | Haiku 5.5 | $17.16 | 67.71 | 82.0% | 1.75 | 30.38 | 0.06 | 0.10 | 0.00 |
 | Reducto | Extract v4 | $20.00 | 56.58 | 100.0% | 6.93 | 33.64 | 0.17 | 2.67 | 0.00 |
+
+### Run settings
+
+Every system ran with a uniform 1,800 s per-document timeout and citations enabled:
+
+- Datalab (`datalab`): `mode=accurate` or `mode=balanced`, `skip_cache=true`, API default `block` citations;
+- Extend (`extend`): `base_processor=extraction_operator`, `parse_engine=parse_performance`, `parse_engine_version=2.5.0`, `citations=true` (default line citations), `api_version=2026-02-09`;
+- Reducto (`reducto`): `parse_model=r-1`, `citations=true`, `citation_model=v2`, `citation_parent_block=bbox_only`, with `deep_extract=true, deep_extract_model=v3` (Deep Extract v3) or `deep_extract=false` (Extract v4);
+- LlamaExtract (`llamaextract`): `tier=agentic_plus` or `tier=agentic`, `cite_sources=true`, `advanced_citations=true`;
+- Claude Code (`claude-code`): `model=anthropic/claude-sonnet-5.5` or `anthropic/claude-haiku-5.5`, `max_budget_usd=15.0`, `citations=true` (`results.parquet` records LLM spend only; the table adds amortized sandbox compute); and
+- Codex (`codex`): `model=openai/gpt-6-luna`, `effort=medium`, `citations=true` (`results.parquet` records LLM spend only; the table adds amortized sandbox compute).
 
 - misread: the address matches, but the value doesn't;
 - unfound: a ground-truth address the system didn't produce;
