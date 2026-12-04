@@ -272,4 +272,7 @@ class Codex(contract.Extractor):
             if not isinstance(text, str):
                 raise ValueError(f"expected JSON text, got {type(text).__name__}")
             got = _coding_harness.parse_json_object(text)
+            if self.citations:
+                schema = q.schema if q is not None else None
+                got = _coding_harness.strip_citation_sidecars(got, schema)
         return contract.extraction(got)
