@@ -384,3 +384,36 @@ def parse_json_object(text: str) -> dict[str, Any]:
     if not isinstance(got, dict):
         raise ValueError(f"expected a JSON object, got {type(got).__name__}")
     return got
+
+
+def _schema_keys(node: Any) -> set[str]:
+    """Every property name declared anywhere in `node`."""
+    keys: set[str] = set()
+    if isinstance(node, dict):
+        props = node.get("properties")
+        if isinstance(props, dict):
+            keys.update(k for k in props if isinstance(k, str))
+        for v in node.values():
+            keys.update(_schema_keys(v))
+    elif isinstance(node, list):
+        for item in node:
+            keys.update(_schema_keys(item))
+    return keys
+
+
+def strip_citation_sidecars(obj: Any, schema: dict[str, Any] | None = None) -> Any:
+    """Recursively drop `*_citations` sidecar keys unless declared in `schema`."""
+    declared = _schema_keys(schema) if isinstance(schema, dict) else set()
+
+    def walk(node: Any) -> Any:
+        if isinstance(node, dict):
+            return {
+                k: walk(v)
+                for k, v in node.items()
+                if not (isinstance(k, str) and k.endswith("_citations") and k not in declared)
+            }
+        if isinstance(node, list):
+            return [walk(item) for item in node]
+        return node
+
+    return walk(obj)

@@ -245,5 +245,19 @@ print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "t
         "invalid_boxes": 0,
         "full_page_boxes": 1,
     }
+    # read() strips *_citations sidecars (including orphaned ones) while keeping schema-declared *_citations fields.
+    from omni_extract_bench.harness import contract
+
+    q = contract.Question(pdf, {"type": "object", "properties": {"total": {"type": "number"}, "regulatory_citations": {"type": "string"}}})
+    stripped = sys_adapter.read(
+        {"output_text": json.dumps({
+            "total": 42,
+            "total_citations": {"page": 1, "bbox": [100, 200, 250, 230]},
+            "orphan_citations": {"page": 1, "bbox": [10, 20, 30, 40]},
+            "regulatory_citations": "17 CFR 240",
+        })},
+        q,
+    )
+    assert stripped == {"total": 42, "regulatory_citations": "17 CFR 240"}
     with pytest.raises(ValueError, match="citations"):
         adapter.ClaudeCode(model="anthropic/claude-sonnet-5.5", citations="yes")  # type: ignore[arg-type]
