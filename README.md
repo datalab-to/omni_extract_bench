@@ -304,21 +304,41 @@ oeb predict --system datalab --doc invoice.pdf --schema schema.json --options '{
 
 ## Results
 
-Every system on our dataset, 620 documents. Accuracy is the matched addresses over the addresses either document
-used. The other columns are the share of addresses that fell short in each way, so a row sums to 100.
+Every system below ran with citations enabled and was scored with `field_matching`. Accuracy is the matched addresses over the addresses either document used; failed documents count as 0. The error columns are the share of addresses that fell short in each way, so accuracy plus the five error columns sum to 100. Datalab prices show the 25% data-sharing rate alongside list price; competitor API prices reflect billed PAYG credits per 1,000 answered pages; coding agent prices amortize LLM spend plus sandbox compute.
 
-| system | setting | accuracy | misread | unfound | fabricated | invented item | invented field |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Datalab | accurate | 93.85 | 3.10 | 1.64 | 0.73 | 0.69 | 0.00 |
-| Datalab | balanced | 93.48 | 2.93 | 2.05 | 0.77 | 0.75 | 0.02 |
-| Reducto | deep_extract v2 | 93.47 | 3.23 | 1.59 | 0.99 | 0.71 | 0.00 |
-| Claude | Opus 5 | 90.96 | 2.33 | 4.91 | 1.22 | 0.58 | 0.00 |
-| Extend | extraction_performance | 90.17 | 3.23 | 1.69 | 0.88 | 4.01 | 0.00 |
-| LlamaExtract | agentic_plus | 87.94 | 3.85 | 2.53 | 5.14 | 0.54 | 0.00 |
-| Gemini | 3.7 Flash | 86.79 | 2.89 | 8.10 | 1.71 | 0.51 | 0.00 |
-| GPT | 5.6 Sol | 83.85 | 2.98 | 11.88 | 0.63 | 0.66 | 0.00 |
-| Mistral | OCR 4.1 | 76.78 | 6.11 | 12.73 | 1.87 | 0.88 | 1.63 |
-| Azure Content Understanding | gpt-4.1-mini | 61.08 | 6.15 | 27.80 | 1.06 | 3.28 | 0.63 |
+### OmniExtractBench (620 documents, 20,001 pages)
+
+Dataset and per-document results parquet: [`datalab-to/omni_extract_bench`](https://huggingface.co/datasets/datalab-to/omni_extract_bench).
+
+| system | setting | USD / 1k pages | accuracy | coverage | misread | unfound | fabricated | invented item | invented field |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Datalab | Lumen Extract accurate | $11.25 ($15 list) | 95.13 | 100.0% | 2.29 | 1.27 | 0.88 | 0.39 | 0.03 |
+| Datalab | Lumen Extract balanced | $3.75 ($5 list) | 94.69 | 100.0% | 2.38 | 1.74 | 0.77 | 0.36 | 0.06 |
+| Extend | Operator (parse 2.5.0) | $60.00 | 94.12 | 99.7% | 2.78 | 1.77 | 0.90 | 0.42 | 0.00 |
+| Reducto | Deep Extract v3 | $40.00 | 94.09 | 100.0% | 2.88 | 1.84 | 0.71 | 0.48 | 0.00 |
+| Claude Code | Sonnet 5.5 | $4.33 | 93.27 | 100.0% | 3.10 | 2.78 | 0.52 | 0.33 | 0.00 |
+| LlamaExtract | Agentic Plus | $89.28 | 92.82 | 99.2% | 3.07 | 2.75 | 0.96 | 0.41 | 0.00 |
+| LlamaExtract | Agentic | $37.50 | 92.26 | 98.7% | 3.10 | 3.04 | 0.90 | 0.71 | 0.00 |
+| Claude Code | Haiku 5.5 | $1.68 | 91.69 | 97.7% | 2.90 | 4.21 | 0.57 | 0.53 | 0.10 |
+| Codex | GPT-6 Luna | $1.12 | 90.79 | 99.5% | 3.62 | 3.96 | 0.58 | 0.87 | 0.17 |
+| Reducto | Extract v4 | $20.00 | 75.76 | 95.8% | 3.23 | 19.63 | 0.80 | 0.58 | 0.00 |
+
+### ExtractBenchPro-Flat (100 documents, 2,622 pages)
+
+Dataset and per-document results parquet: [`datalab-to/extractbenchpro-flat`](https://huggingface.co/datasets/datalab-to/extractbenchpro-flat).
+
+| system | setting | USD / 1k pages | accuracy | coverage | misread | unfound | fabricated | invented item | invented field |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Extend | Operator (parse 2.5.0) | $76.76 | 90.20 | 95.0% | 2.30 | 7.15 | 0.13 | 0.22 | 0.00 |
+| Datalab | Lumen Extract accurate | $11.25 ($15 list) | 89.81 | 100.0% | 4.69 | 4.89 | 0.15 | 0.46 | 0.00 |
+| LlamaExtract | Agentic Plus | $90.00 | 88.58 | 97.0% | 5.03 | 6.15 | 0.06 | 0.19 | 0.00 |
+| Claude Code | Sonnet 5.5 | $44.46 | 88.56 | 93.0% | 1.92 | 9.29 | 0.08 | 0.15 | 0.00 |
+| Datalab | Lumen Extract balanced | $3.75 ($5 list) | 85.84 | 100.0% | 3.84 | 9.05 | 0.20 | 1.06 | 0.02 |
+| LlamaExtract | Agentic | $37.50 | 85.24 | 95.0% | 5.97 | 8.54 | 0.08 | 0.18 | 0.00 |
+| Reducto | Deep Extract v3 | $40.00 | 83.45 | 100.0% | 5.01 | 9.95 | 0.13 | 1.47 | 0.00 |
+| Codex | GPT-6 Luna | $4.49 | 76.67 | 98.0% | 9.08 | 13.02 | 0.33 | 0.89 | 0.01 |
+| Claude Code | Haiku 5.5 | $17.16 | 67.71 | 82.0% | 1.75 | 30.38 | 0.06 | 0.10 | 0.00 |
+| Reducto | Extract v4 | $20.00 | 56.58 | 100.0% | 6.93 | 33.64 | 0.17 | 2.67 | 0.00 |
 
 - misread: the address matches, but the value doesn't;
 - unfound: a ground-truth address the system didn't produce;
