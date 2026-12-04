@@ -39,6 +39,16 @@ class Datalab(contract.Extractor):
         default=False,
         metadata={"help": "re-run every document instead of returning Datalab's stored answer for the same file "
                           "and schema; on for a rerun of a dataset the account has already run"})
+    citation_granularity: str = dataclasses.field(
+        default="",
+        metadata={"choices": ["", "block", "phrase"],
+                  "help": "citation granularity sent to /api/v1/extract: '' (API default), 'block' or 'phrase'"})
+
+    def __post_init__(self) -> None:
+        if self.citation_granularity not in ("", "block", "phrase"):
+            raise ValueError(
+                f"citation_granularity must be '', 'block', or 'phrase'; got {self.citation_granularity!r}"
+            )
 
     def prepare_schema(self, schema: dict) -> dict:
         """The schema in Datalab's dialect (`dialect`)."""
@@ -62,7 +72,9 @@ class Datalab(contract.Extractor):
                         files={"file": (pdf.name, fh, "application/pdf")},
                         data={"page_schema": json.dumps(schema),
                               "extraction_mode": self.mode, "output_format": "json",
-                              **({"skip_cache": "true"} if self.skip_cache else {})})
+                              **({"skip_cache": "true"} if self.skip_cache else {}),
+                              **({"citation_granularity": self.citation_granularity}
+                                 if self.citation_granularity else {})})
                 except httpx.TransportError as exc:
                     raise contract.unreachable("the upload didn't reach Datalab", exc) from exc
             if resp.status_code != 200:
