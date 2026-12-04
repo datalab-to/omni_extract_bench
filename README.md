@@ -348,8 +348,8 @@ Every system ran with a uniform 1,800 s per-document timeout and citations enabl
 - Extend (`extend`): `base_processor=extraction_operator`, `parse_engine=parse_performance`, `parse_engine_version=2.5.0`, `citations=true` (default line citations), `api_version=2026-02-09`;
 - Reducto (`reducto`): `parse_model=r-1`, `citations=true`, `citation_model=v2`, `citation_parent_block=bbox_only`, with `deep_extract=true, deep_extract_model=v3` (Deep Extract v3) or `deep_extract=false` (Extract v4);
 - LlamaExtract (`llamaextract`): `tier=agentic_plus` or `tier=agentic`, `cite_sources=true`, `advanced_citations=true`;
-- Claude Code (`claude-code`): `model=anthropic/claude-sonnet-5.5` or `anthropic/claude-haiku-5.5`, `max_budget_usd=15.0`, `citations=true`; and
-- Codex (`codex`): `model=openai/gpt-6-luna`, `effort=medium`, `citations=true`.
+- Claude Code (`claude-code`): `model=anthropic/claude-sonnet-5.5` or `anthropic/claude-haiku-5.5`, `max_budget_usd=15.0`, `citations=true` (`results.parquet` records LLM spend only; the table adds amortized sandbox compute); and
+- Codex (`codex`): `model=openai/gpt-6-luna`, `effort=medium`, `citations=true` (`results.parquet` records LLM spend only; the table adds amortized sandbox compute).
 
 - misread: the address matches, but the value doesn't;
 - unfound: a ground-truth address the system didn't produce;
