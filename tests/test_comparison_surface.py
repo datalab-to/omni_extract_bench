@@ -138,6 +138,21 @@ report("one digit different in an account number is a mismatch",
        cmp_leaf("8303911426", "8303511426") < 1.0)
 report("...and an integer is never rounded into a neighbour",
        cmp_leaf(1234567891, 1234567892) < 1.0)
+report("...even past float64's 2^53 exact integer limit",
+       cmp_leaf("9007199254740993", "9007199254740992") < 1.0
+       and cmp_leaf(9007199254740993, 9007199254740992) < 1.0
+       and cmp_leaf("9007199254740993.0", "9007199254740992.0") < 1.0,
+       f"keys {canon_key('9007199254740993')!r} vs {canon_key('9007199254740992')!r}")
+report("large decimals keep their exact integer part and 7-digit fraction",
+       cmp_leaf("123456789012.1234567", "123456789012.1234568") < 1.0
+       and cmp_leaf("10000000000000000.1", "10000000000000000") < 1.0
+       and cmp_leaf("123456789012345678901234567891.5", "123456789012345678901234567892.5") < 1.0,
+       f"{canon_key('123456789012.1234567')!r}, {canon_key('10000000000000000.1')!r}")
+report("small floats in scientific notation match their decimal string and not a positive exponent",
+       cmp_leaf(0.00001, "0.00001") >= 1.0
+       and cmp_leaf(0.00001, 0.0000100000001) >= 1.0
+       and cmp_leaf(0.00001, "1e05") < 1.0,
+       f"keys {canon_key(0.00001)!r} vs {canon_key('0.00001')!r}")
 note("only values containing a '.' are parsed as decimals, so IDs cannot be fuzzed")
 
 print(f"\n{'Comparison surface is as documented' if not FAILS else 'Failures:'}")
