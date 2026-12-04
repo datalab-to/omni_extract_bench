@@ -1,8 +1,11 @@
-"""Claude Code: Anthropic's `claude` CLI running headlessly on a PDF in an isolated workspace,
-talking to OpenRouter's Anthropic Messages API (`OPENROUTER_API_KEY`).
+"""Claude Code: Anthropic's `claude` CLI running headlessly on a PDF in an isolated workspace.
+Talks directly to Anthropic by default (`ANTHROPIC_API_KEY`), or to an Anthropic-compatible endpoint
+such as OpenRouter when `base_url` is set (`OPENROUTER_API_KEY` or `ANTHROPIC_API_KEY`).
 
     oeb init claude-code > claude-code.yaml
-    oeb run --config claude-code.yaml --set system.claude-code.model=anthropic/claude-sonnet-5.5"""
+    oeb run --config claude-code.yaml
+    oeb run --config claude-code.yaml --set system.claude-code.base_url=https://openrouter.ai/api \\
+        --set system.claude-code.model=anthropic/claude-sonnet-5.5"""
 
 from __future__ import annotations
 
@@ -21,8 +24,7 @@ from .. import contract
 from . import _coding_harness
 
 BINARY = "claude"
-OPENROUTER_ANTHROPIC_BASE = "https://openrouter.ai/api"
-DEFAULT_MODEL = "anthropic/claude-sonnet-5.5"
+DEFAULT_MODEL = "claude-sonnet-5-5"
 EFFORTS = ("", "low", "medium", "high", "max")
 DEFAULT_TOOLS = "Bash,Read,Write,Edit,Glob,Grep"
 DEFAULT_PROMPT = (
@@ -80,17 +82,40 @@ def _cost_from_envelope(envelope: dict[str, Any] | None) -> adapter.Cost:
     )
 
 
+def _resolve_auth(base_url: str) -> dict[str, str]:
+    """Build auth env vars for `claude -p`: direct Anthropic when `base_url` is empty, else `ANTHROPIC_BASE_URL`
+    with `OPENROUTER_API_KEY` (as `ANTHROPIC_AUTH_TOKEN`) or `ANTHROPIC_API_KEY`."""
+    if not base_url:
+        return {"ANTHROPIC_API_KEY": os.environ["ANTHROPIC_API_KEY"]}
+    is_openrouter = "openrouter.ai" in base_url.lower()
+    if is_openrouter:
+        if key := os.environ.get("OPENROUTER_API_KEY"):
+            return {"ANTHROPIC_BASE_URL": base_url, "ANTHROPIC_AUTH_TOKEN": key, "ANTHROPIC_API_KEY": ""}
+        if key := os.environ.get("ANTHROPIC_API_KEY"):
+            return {"ANTHROPIC_BASE_URL": base_url, "ANTHROPIC_AUTH_TOKEN": key, "ANTHROPIC_API_KEY": ""}
+        raise KeyError("OPENROUTER_API_KEY")
+    if key := os.environ.get("ANTHROPIC_API_KEY"):
+        return {"ANTHROPIC_BASE_URL": base_url, "ANTHROPIC_API_KEY": key}
+    if key := os.environ.get("OPENROUTER_API_KEY"):
+        return {"ANTHROPIC_BASE_URL": base_url, "ANTHROPIC_AUTH_TOKEN": key, "ANTHROPIC_API_KEY": ""}
+    raise KeyError("ANTHROPIC_API_KEY")
+
+
 @dataclasses.dataclass(frozen=True)
 class ClaudeCode(contract.Extractor):
-    """Claude Code (`claude -p`) extracting fields from a PDF in an isolated temporary workspace via OpenRouter."""
+    """Claude Code (`claude -p`) extracting fields from a PDF in an isolated temporary workspace."""
 
     name: ClassVar[str] = "claude-code"
-    keys: ClassVar[tuple[str, ...]] = ("OPENROUTER_API_KEY",)
+    keys: ClassVar[tuple[str, ...]] = ("ANTHROPIC_API_KEY",)
     workers: ClassVar[int] = 16
 
     model: str = dataclasses.field(
         default=DEFAULT_MODEL,
-        metadata={"help": "OpenRouter model slug (e.g. anthropic/claude-sonnet-5.5), pinned for all Claude Code model tiers"},
+        metadata={"help": "model id (e.g. claude-sonnet-5-5 directly, or anthropic/claude-sonnet-5.5 via OpenRouter)"},
+    )
+    base_url: str = dataclasses.field(
+        default="",
+        metadata={"help": "empty for direct Anthropic API; or an Anthropic-compatible endpoint such as https://openrouter.ai/api"},
     )
     effort: str = dataclasses.field(
         default="",
@@ -123,7 +148,9 @@ class ClaudeCode(contract.Extractor):
 
     def __post_init__(self) -> None:
         if not isinstance(self.model, str) or not self.model.strip():
-            raise ValueError(f"model is a non-empty OpenRouter model slug; not {self.model!r}.")
+            raise ValueError(f"model is a non-empty model id; not {self.model!r}.")
+        if not isinstance(self.base_url, str):
+            raise ValueError(f"base_url is a string; not {type(self.base_url).__name__}.")
         if self.effort not in EFFORTS:
             raise ValueError(f'effort is "" or one of low, medium, high, max; not {self.effort!r}.')
         _coding_harness.validate_budget_options(self.budget_per_page_usd, self.budget_min_pages, self.max_budget_usd)
@@ -134,12 +161,20 @@ class ClaudeCode(contract.Extractor):
         if not isinstance(self.prompt, str) or not self.prompt.strip():
             raise ValueError("prompt must be a non-empty string.")
 
+    def missing_keys(self) -> list[str]:
+        """Direct Anthropic requires ANTHROPIC_API_KEY; custom `base_url` accepts OPENROUTER_API_KEY or ANTHROPIC_API_KEY."""
+        if not self.base_url:
+            return [] if os.environ.get("ANTHROPIC_API_KEY") else ["ANTHROPIC_API_KEY"]
+        if os.environ.get("OPENROUTER_API_KEY") or os.environ.get("ANTHROPIC_API_KEY"):
+            return []
+        return ["OPENROUTER_API_KEY"] if "openrouter.ai" in self.base_url.lower() else ["ANTHROPIC_API_KEY"]
+
     def extract(self, pdf: Path, schema: dict, *, timeout: float) -> adapter.Call:
         if shutil.which(BINARY) is None:
             raise FileNotFoundError(f"{BINARY!r} CLI not found on PATH; install `@anthropic-ai/claude-code`.")
 
         clock = adapter.Budget(timeout)
-        api_key = os.environ["OPENROUTER_API_KEY"]
+        auth_env = _resolve_auth(self.base_url.rstrip("/"))
         version = _coding_harness.cli_version(BINARY)
 
         with tempfile.TemporaryDirectory(prefix="oeb-claude-code-", ignore_cleanup_errors=True) as tmp:
@@ -187,9 +222,7 @@ class ClaudeCode(contract.Extractor):
 
             # Pin every Claude Code model tier to `self.model` so helper/subagent calls never send unmapped IDs.
             extra_env = {
-                "ANTHROPIC_BASE_URL": OPENROUTER_ANTHROPIC_BASE,
-                "ANTHROPIC_AUTH_TOKEN": api_key,
-                "ANTHROPIC_API_KEY": "",
+                **auth_env,
                 "ANTHROPIC_DEFAULT_SONNET_MODEL": self.model,
                 "ANTHROPIC_DEFAULT_OPUS_MODEL": self.model,
                 "ANTHROPIC_DEFAULT_HAIKU_MODEL": self.model,
@@ -223,7 +256,7 @@ class ClaudeCode(contract.Extractor):
                 or f"exit {result.exit_code}"
             )
             if errored and _coding_harness.is_account_error(f"{err_detail}\n{result.stderr[-400:]}"):
-                raise RuntimeError(f"claude-code OpenRouter account/auth error (stopping run): {err_detail}")
+                raise RuntimeError(f"claude-code API account/auth error (stopping run): {err_detail}")
 
             output_file = work / "output.json"
             output_text: str | None = None

@@ -214,7 +214,7 @@ def test_a_model_id_is_the_llm_adapter_and_names_its_folder():
 def test_every_shipped_vendor_declares_its_key():
     want = {"datalab": ("DATALAB_API_KEY",), "reducto": ("REDUCTO_API_KEY",), "extend": ("EXTEND_API_KEY",),
             "llamaextract": ("LLAMA_CLOUD_API_KEY",), "mistral": ("MISTRAL_API_KEY",),
-            "azure-cu": ("AZURE_CU_KEY",), "claude-code": ("OPENROUTER_API_KEY",)}
+            "azure-cu": ("AZURE_CU_KEY",), "claude-code": ("ANTHROPIC_API_KEY",)}
     assert {a.name: a.keys for a in harness.SHIPPED} == want
     assert harness.LLM.keys == ("OPENROUTER_API_KEY",)
 

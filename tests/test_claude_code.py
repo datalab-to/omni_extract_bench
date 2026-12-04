@@ -11,6 +11,7 @@ import pytest
 from omni_bench_core import errors
 
 from omni_extract_bench import harness
+from omni_extract_bench.harness import contract
 from omni_extract_bench.harness.providers import _coding_harness
 from omni_extract_bench.harness.providers import claude_code as adapter
 
@@ -38,7 +39,7 @@ def _make_stub_claude(tmp_path: Path, script_body: str) -> Path:
     return bin_path
 
 
-def test_claude_code_invokes_openrouter_directly_with_env_isolation_and_envelope_cost(
+def test_claude_code_direct_anthropic_default_with_env_isolation_and_envelope_cost(
     pdf: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     capture = tmp_path / "capture.json"
@@ -77,31 +78,32 @@ print(json.dumps({{
     )
 
     monkeypatch.setattr(adapter, "BINARY", str(stub))
-    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test-key")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test-key")
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
     monkeypatch.setenv("DATALAB_API_KEY", "dl-secret-must-not-leak")
 
     sys_adapter = harness.system(
         "claude-code",
         {
-            "model": "anthropic/claude-sonnet-5.5",
+            "model": "claude-sonnet-5-5",
             "effort": "high",
             "budget_per_page_usd": 0.0225,
             "budget_min_pages": 5,
             "max_budget_usd": 15.0,
         },
     )
+    assert sys_adapter.missing_keys() == []
     call = sys_adapter.extract(pdf, TOTAL_SCHEMA, timeout=60.0)
 
     seen = json.loads(capture.read_text())
     assert seen["files"] == ["document.pdf", "schema.json"]
     assert "DATALAB_API_KEY" not in seen["env"]
-    assert "OPENROUTER_API_KEY" not in seen["env"]
-    assert seen["env"]["ANTHROPIC_BASE_URL"] == adapter.OPENROUTER_ANTHROPIC_BASE
-    assert seen["env"]["ANTHROPIC_AUTH_TOKEN"] == "sk-or-test-key"
-    assert seen["env"]["ANTHROPIC_API_KEY"] == ""
-    assert seen["env"]["ANTHROPIC_DEFAULT_SONNET_MODEL"] == "anthropic/claude-sonnet-5.5"
-    assert seen["env"]["ANTHROPIC_DEFAULT_HAIKU_MODEL"] == "anthropic/claude-sonnet-5.5"
-    assert seen["env"]["CLAUDE_CODE_SUBAGENT_MODEL"] == "anthropic/claude-sonnet-5.5"
+    assert "ANTHROPIC_BASE_URL" not in seen["env"]
+    assert "ANTHROPIC_AUTH_TOKEN" not in seen["env"]
+    assert seen["env"]["ANTHROPIC_API_KEY"] == "sk-ant-test-key"
+    assert seen["env"]["ANTHROPIC_DEFAULT_SONNET_MODEL"] == "claude-sonnet-5-5"
+    assert seen["env"]["ANTHROPIC_DEFAULT_HAIKU_MODEL"] == "claude-sonnet-5-5"
+    assert seen["env"]["CLAUDE_CODE_SUBAGENT_MODEL"] == "claude-sonnet-5-5"
 
     argv = seen["argv"]
     assert "--bare" in argv and "--no-session-persistence" in argv and "--strict-mcp-config" in argv
@@ -120,8 +122,44 @@ print(json.dumps({{
     assert sys_adapter.read(call.raw, None) == {"total": 42}
 
 
+def test_claude_code_openrouter_base_url_uses_openrouter_key(
+    pdf: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    capture = tmp_path / "capture.json"
+    stub = _make_stub_claude(
+        tmp_path,
+        f"""
+import json, os, sys
+from pathlib import Path
+if sys.argv[1:] == ["--version"]:
+    sys.exit(0)
+Path({str(capture)!r}).write_text(json.dumps({{"env": dict(os.environ)}}))
+Path("output.json").write_text(json.dumps({{"total": 5}}))
+print(json.dumps({{"type": "result", "is_error": False, "total_cost_usd": 0.01}}))
+""",
+    )
+    monkeypatch.setattr(adapter, "BINARY", str(stub))
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+
+    sys_adapter = harness.system(
+        "claude-code",
+        {"model": "anthropic/claude-sonnet-5.5", "base_url": "https://openrouter.ai/api"},
+    )
+    assert sys_adapter.missing_keys() == ["OPENROUTER_API_KEY"]
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test-key")
+    assert sys_adapter.missing_keys() == []
+    sys_adapter.extract(pdf, TOTAL_SCHEMA, timeout=60.0)
+    seen = json.loads(capture.read_text())["env"]
+    assert seen["ANTHROPIC_BASE_URL"] == "https://openrouter.ai/api"
+    assert seen["ANTHROPIC_AUTH_TOKEN"] == "sk-or-test-key"
+    assert seen["ANTHROPIC_API_KEY"] == ""
+    assert "OPENROUTER_API_KEY" not in seen
+
+
 def test_envelope_fallback_and_account_error_stop(pdf: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
 
     fallback = _make_stub_claude(
         tmp_path,
@@ -133,7 +171,7 @@ print(json.dumps({"type": "result", "is_error": False, "total_cost_usd": 0.01, "
 """,
     )
     monkeypatch.setattr(adapter, "BINARY", str(fallback))
-    sys_adapter = adapter.ClaudeCode(model="anthropic/claude-sonnet-5.5")
+    sys_adapter = adapter.ClaudeCode(model="claude-sonnet-5-5")
     call = sys_adapter.extract(pdf, TOTAL_SCHEMA, timeout=60.0)
     assert call.raw["output_source"] == "envelope.result"
     assert sys_adapter.read(call.raw, None) == {"total": 7}
@@ -170,28 +208,28 @@ sys.exit(1)
 
 
 def test_timeout_missing_binary_bad_output_and_validation(pdf: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
 
     monkeypatch.setattr(adapter, "BINARY", str(tmp_path / "does-not-exist"))
     with pytest.raises(FileNotFoundError, match="not found on PATH"):
-        adapter.ClaudeCode(model="anthropic/claude-sonnet-5.5").extract(pdf, TOTAL_SCHEMA, timeout=10.0)
+        adapter.ClaudeCode(model="claude-sonnet-5-5").extract(pdf, TOTAL_SCHEMA, timeout=10.0)
 
     sleeper = _make_stub_claude(tmp_path, "import sys, time\nif sys.argv[1:] == ['--version']: sys.exit(0)\ntime.sleep(30)\n")
     monkeypatch.setattr(adapter, "BINARY", str(sleeper))
     with pytest.raises(errors.SystemTimeout, match="did not finish"):
-        adapter.ClaudeCode(model="anthropic/claude-sonnet-5.5").extract(pdf, TOTAL_SCHEMA, timeout=1.0)
+        adapter.ClaudeCode(model="claude-sonnet-5-5").extract(pdf, TOTAL_SCHEMA, timeout=1.0)
 
     silent = _make_stub_claude(tmp_path, "import sys\nsys.exit(1)\n")
     monkeypatch.setattr(adapter, "BINARY", str(silent))
     with pytest.raises(errors.SystemFailed, match=r"no output\.json"):
-        adapter.ClaudeCode(model="anthropic/claude-sonnet-5.5").extract(pdf, TOTAL_SCHEMA, timeout=10.0)
+        adapter.ClaudeCode(model="claude-sonnet-5-5").extract(pdf, TOTAL_SCHEMA, timeout=10.0)
 
     bad_json = _make_stub_claude(
         tmp_path,
         "import sys\nfrom pathlib import Path\nif sys.argv[1:] == ['--version']: sys.exit(0)\nPath('output.json').write_text('not json')\n",
     )
     monkeypatch.setattr(adapter, "BINARY", str(bad_json))
-    sys_adapter = adapter.ClaudeCode(model="anthropic/claude-sonnet-5.5")
+    sys_adapter = adapter.ClaudeCode(model="claude-sonnet-5-5")
     call = sys_adapter.extract(pdf, TOTAL_SCHEMA, timeout=10.0)
     with pytest.raises(errors.SystemFailed, match="claude-code output"):
         sys_adapter.read(call.raw, None)
@@ -202,9 +240,9 @@ def test_timeout_missing_binary_bad_output_and_validation(pdf: Path, tmp_path: P
     assert _coding_harness.budget_for_pages(10, budget_per_page_usd=0.0, budget_min_pages=5, max_budget_usd=15.0) == 15.0
 
     with pytest.raises(ValueError, match="effort"):
-        adapter.ClaudeCode(model="anthropic/claude-sonnet-5.5", effort="turbo")
+        adapter.ClaudeCode(model="claude-sonnet-5-5", effort="turbo")
     with pytest.raises(ValueError, match="budget_min_pages"):
-        adapter.ClaudeCode(model="anthropic/claude-sonnet-5.5", budget_per_page_usd=0.0, budget_min_pages=10)
+        adapter.ClaudeCode(model="claude-sonnet-5-5", budget_per_page_usd=0.0, budget_min_pages=10)
 
 
 def test_claude_code_citations_appends_prompt_and_records_citation_stats(
@@ -231,9 +269,9 @@ print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "t
 """,
     )
     monkeypatch.setattr(adapter, "BINARY", str(stub))
-    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
 
-    sys_adapter = adapter.ClaudeCode(model="anthropic/claude-sonnet-5.5", citations=True)
+    sys_adapter = adapter.ClaudeCode(model="claude-sonnet-5-5", citations=True)
     call = sys_adapter.extract(pdf, TOTAL_SCHEMA, timeout=60.0)
     sent_prompt = json.loads(capture.read_text())["prompt"]
     assert "## Citations" in sent_prompt and "pdftotext -bbox" in sent_prompt
@@ -245,9 +283,6 @@ print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "t
         "invalid_boxes": 0,
         "full_page_boxes": 1,
     }
-    # read() strips *_citations sidecars (including orphaned ones) while keeping schema-declared *_citations fields.
-    from omni_extract_bench.harness import contract
-
     q = contract.Question(pdf, {"type": "object", "properties": {"total": {"type": "number"}, "regulatory_citations": {"type": "string"}}})
     stripped = sys_adapter.read(
         {"output_text": json.dumps({
@@ -260,4 +295,4 @@ print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "t
     )
     assert stripped == {"total": 42, "regulatory_citations": "17 CFR 240"}
     with pytest.raises(ValueError, match="citations"):
-        adapter.ClaudeCode(model="anthropic/claude-sonnet-5.5", citations="yes")  # type: ignore[arg-type]
+        adapter.ClaudeCode(model="claude-sonnet-5-5", citations="yes")  # type: ignore[arg-type]
