@@ -148,11 +148,11 @@ class Codex(contract.Extractor):
         metadata={"help": "empty for direct OpenAI API; or an OpenAI-compatible endpoint such as https://openrouter.ai/api/v1"},
     )
     effort: str = dataclasses.field(
-        default="",
+        default="medium",
         metadata={"choices": list(EFFORTS), "help": 'Codex `model_reasoning_effort`: "" (CLI default), low, medium, high or xhigh'},
     )
     citations: bool = dataclasses.field(
-        default=False,
+        default=True,
         metadata={"help": "require tight page/bbox `<field>_citations` alongside extracted values"},
     )
     prompt: str = dataclasses.field(

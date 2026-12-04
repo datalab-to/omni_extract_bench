@@ -130,17 +130,14 @@ class ClaudeCode(contract.Extractor):
         metadata={"help": "minimum billable page count for budget_per_page_usd"},
     )
     max_budget_usd: float = dataclasses.field(
-        default=0.0,
-        metadata={"help": "0: no flat cap; else maximum USD per document (tighter cap wins if budget_per_page_usd is also set)"},
-    )
+        default=15.0,
+        metadata={"help": "0: no flat cap; else maximum USD per document (tighter cap wins if budget_per_page_usd is also set)"})
     tools: str = dataclasses.field(
         default=DEFAULT_TOOLS,
-        metadata={"help": "Claude Code `--tools` allowlist (WebFetch and WebSearch excluded by default)"},
-    )
+        metadata={"help": "Claude Code `--tools` allowlist (WebFetch and WebSearch excluded by default)"})
     citations: bool = dataclasses.field(
-        default=False,
-        metadata={"help": "require tight page/bbox `<field>_citations` alongside extracted values"},
-    )
+        default=True,
+        metadata={"help": "require tight page/bbox `<field>_citations` alongside extracted values"})
     prompt: str = dataclasses.field(
         default=DEFAULT_PROMPT,
         metadata={"help": "prompt sent to `claude -p` instructing it to read document.pdf and schema.json and write output.json"},

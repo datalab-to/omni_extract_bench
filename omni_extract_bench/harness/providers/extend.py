@@ -196,14 +196,14 @@ class Extend(contract.Extractor):
     keys: ClassVar[tuple[str, ...]] = ("EXTEND_API_KEY",)
     workers: ClassVar[int] = 5
     base_processor: str = dataclasses.field(
-        default="extraction_performance",
+        default="extraction_operator",
         metadata={"choices": list(BASE_PROCESSORS),
-                  "help": "base processor: extraction_performance, extraction_light, or extraction_operator (agentic)"})
+                  "help": "base processor: extraction_operator (agentic), extraction_performance, or extraction_light"})
     base_version: str = dataclasses.field(
         default="",
         metadata={"help": "optional processor version pin (empty for latest stable)"})
     citations: bool = dataclasses.field(
-        default=False,
+        default=True,
         metadata={"help": "enable spatial citations in output.metadata (kept in raw)"})
     citation_mode: str = dataclasses.field(
         default="",
@@ -218,11 +218,11 @@ class Extend(contract.Extractor):
         metadata={"choices": list(ARRAY_STRATEGIES),
                   "help": "large-array strategy for non-operator processors (omitted for extraction_operator)"})
     parse_engine: str = dataclasses.field(
-        default="",
+        default="parse_performance",
         metadata={"choices": list(PARSE_ENGINES),
                   "help": "optional parseConfig.engine override: '', parse_performance, parse_light, or parse_auto"})
     parse_engine_version: str = dataclasses.field(
-        default="",
+        default="2.5.0",
         metadata={"help": "optional parseConfig.engineVersion pin (requires parse_engine, e.g. '2.5.0')"})
     poll_interval: int = POLL_S
     api_version: str = API_VERSION

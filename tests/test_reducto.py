@@ -78,7 +78,7 @@ def test_reducto_extract_and_deep_extract_payloads_and_per_page_cost(
     monkeypatch.setattr(rd.httpx, "Client", lambda *a, **kw: real_client(transport=httpx.MockTransport(handler)))
 
     # 1. Standard Extract v4 + r-1 + citation_model v2 (default bbox_only)
-    std = rd.Reducto(deep_extract=False, parse_model="r-1", citations=True, citation_model="v2", poll_interval=0)
+    std = rd.Reducto(deep_extract=False, deep_extract_model="", parse_model="r-1", citations=True, citation_model="v2", poll_interval=0)
     c1 = std.extract(pdf, SCHEMA, timeout=60.0)
     assert seen_payloads[0] == {
         "async": {"priority": False},
@@ -255,7 +255,7 @@ def test_reducto_cost_edge_cases_and_validation() -> None:
     with pytest.raises(ValueError, match="citation_model must be"):
         rd.Reducto(citations=True, citation_model="v9")
     with pytest.raises(ValueError, match="citation_parent_block requires citations=True"):
-        rd.Reducto(citations=False, citation_parent_block="full")
+        rd.Reducto(citations=False, citation_model="", citation_parent_block="full")
     with pytest.raises(ValueError, match="citation_parent_block must be"):
         rd.Reducto(citations=True, citation_parent_block="none")
     with pytest.raises(ValueError, match="agentic_table_mode only applies to parse_model='legacy'"):

@@ -217,10 +217,10 @@ class LlamaExtract(contract.Extractor):
         metadata={"choices": list(PARSE_TIERS),
                   "help": "override the underlying v2 parse tier (fast, cost_effective, agentic, agentic_plus); '' for default"})
     cite_sources: bool = dataclasses.field(
-        default=False,
+        default=True,
         metadata={"help": "enable per-field source citations in extract_metadata"})
     advanced_citations: bool = dataclasses.field(
-        default=False,
+        default=True,
         metadata={"help": "granular bounding-box citations (requires cite_sources=True; not valid on turbo)"})
     confidence_scores: bool = dataclasses.field(
         default=False,

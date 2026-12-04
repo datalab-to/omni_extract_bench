@@ -177,9 +177,15 @@ def test_llamaextract_already_settled_malformed_usage_low_budget_and_failed(
 
 
 def test_llamaextract_v2_validation_turbo_and_registry() -> None:
-    # Default configuration omits optional v2 fields cleanly.
+    # Default configuration enables citations matching the published benchmark runs.
     default_cfg = le.LlamaExtract()._configuration(SCHEMA)
-    assert default_cfg == {"tier": "agentic_plus", "extraction_target": "per_doc", "data_schema": SCHEMA}
+    assert default_cfg == {
+        "tier": "agentic_plus",
+        "extraction_target": "per_doc",
+        "data_schema": SCHEMA,
+        "cite_sources": True,
+        "advanced_citations": True,
+    }
 
     # Registry builds LlamaExtract cleanly with the new options.
     inst = harness.system(
@@ -194,11 +200,11 @@ def test_llamaextract_v2_validation_turbo_and_registry() -> None:
     with pytest.raises(ValueError, match="requires tier='agentic_plus'"):
         le.LlamaExtract(tier="agentic", effort="max")
 
-    # Turbo works with cite_sources=True (default advanced_citations=False), rejects parse_tier and advanced_citations.
-    turbo_cfg = le.LlamaExtract(tier="turbo", cite_sources=True)._configuration(SCHEMA)
+    # Turbo works with cite_sources=True and advanced_citations=False, rejects parse_tier and advanced_citations.
+    turbo_cfg = le.LlamaExtract(tier="turbo", cite_sources=True, advanced_citations=False)._configuration(SCHEMA)
     assert turbo_cfg == {"tier": "turbo", "extraction_target": "per_doc", "data_schema": SCHEMA, "cite_sources": True}
     with pytest.raises(ValueError, match="parse_tier is not supported"):
-        le.LlamaExtract(tier="turbo", parse_tier="agentic")
+        le.LlamaExtract(tier="turbo", advanced_citations=False, parse_tier="agentic")
     with pytest.raises(ValueError, match="advanced_citations is not supported"):
         le.LlamaExtract(tier="turbo", cite_sources=True, advanced_citations=True)
     with pytest.raises(ValueError, match="requires cite_sources=True"):
