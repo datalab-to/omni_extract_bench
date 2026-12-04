@@ -1,8 +1,5 @@
 # Changelog
 
-Releases before October 2026 are summarized in one line each. Their full notes are on the
-[GitHub releases page](https://github.com/datalab-to/omni_extract_bench/releases).
-
 ## 1.5.0 - 2026-11-04
 
 New:
