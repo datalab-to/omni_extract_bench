@@ -340,16 +340,7 @@ Dataset and per-document results parquet: [`datalab-to/extractbenchpro-flat`](ht
 | Claude Code | Haiku 5.5 | $17.16 | 67.71 | 82.0% | 1.75 | 30.38 | 0.06 | 0.10 | 0.00 |
 | Reducto | Extract v4 | $20.00 | 56.58 | 100.0% | 6.93 | 33.64 | 0.17 | 2.67 | 0.00 |
 
-### Run settings
-
-Every system ran with a uniform 1,800 s per-document timeout and citations enabled:
-
-- Datalab (`datalab`): `mode=accurate` or `mode=balanced`, `skip_cache=true`, API default `block` citations;
-- Extend (`extend`): `base_processor=extraction_operator`, `parse_engine=parse_performance`, `parse_engine_version=2.5.0`, `citations=true` (default line citations), `api_version=2026-02-09`;
-- Reducto (`reducto`): `parse_model=r-1`, `citations=true`, `citation_model=v2`, `citation_parent_block=bbox_only`, with `deep_extract=true, deep_extract_model=v3` (Deep Extract v3) or `deep_extract=false` (Extract v4);
-- LlamaExtract (`llamaextract`): `tier=agentic_plus` or `tier=agentic`, `cite_sources=true`, `advanced_citations=true`;
-- Claude Code (`claude-code`): `model=anthropic/claude-sonnet-5.5` or `anthropic/claude-haiku-5.5`, `max_budget_usd=15.0`, `citations=true`; and
-- Codex (`codex`): `model=openai/gpt-6-luna`, `effort=medium`, `citations=true`.
+Every system ran with a uniform 1,800 s per-document timeout using each adapter's default settings in [`omni_extract_bench/harness/providers/`](https://github.com/datalab-to/omni_extract_bench/tree/main/omni_extract_bench/harness/providers) (with the tier or model shown in the `setting` column).
 
 For Claude Code and Codex, `results.parquet` records LLM spend only (`cost_usd`); the tables add amortized Modal Sandbox compute (1 vCPU / 4 GiB for OmniExtractBench and Codex; 2 vCPU / 8 GiB for Claude Code on ExtractBenchPro-Flat, priced at Modal's listed sandbox CPU/memory rates over total run duration and divided by answered pages).
 
