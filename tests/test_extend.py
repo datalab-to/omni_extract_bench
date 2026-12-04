@@ -89,6 +89,8 @@ def test_extend_operator_and_performance_payloads_and_credits(
         citations=True,
         citation_mode="word",
         array_citation_strategy="property",
+        parse_engine="",
+        parse_engine_version="",
         poll_interval=0,
     )
     c2 = perf.extract(pdf, SCHEMA, timeout=60.0)
@@ -180,7 +182,7 @@ def test_extend_validation() -> None:
     with pytest.raises(ValueError, match="parse_engine"):
         ex.Extend(parse_engine="bogus")
     with pytest.raises(ValueError, match="parse_engine_version requires parse_engine"):
-        ex.Extend(parse_engine_version="2.5.0")
+        ex.Extend(parse_engine="", parse_engine_version="2.5.0")
     with pytest.raises(ValueError, match="citation_mode requires citations=True"):
         ex.Extend(citations=False, citation_mode="line")
     with pytest.raises(ValueError, match="array_citation_strategy requires citations=True"):

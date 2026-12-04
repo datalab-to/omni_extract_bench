@@ -289,22 +289,22 @@ class Reducto(contract.Extractor):
         default=True,
         metadata={"help": "True: Deep Extract ($40/1k pages); False: standard Extract v4 ($20/1k pages)"})
     deep_extract_model: str = dataclasses.field(
-        default="",
+        default="v3",
         metadata={"choices": list(DEEP_EXTRACT_MODELS),
-                  "help": "Deep Extract model pin: '' (default v3), 'v3' or 'v4' (requires deep_extract=True)"})
+                  "help": "Deep Extract model pin: '' (server default), 'v3' or 'v4' (requires deep_extract=True)"})
     parse_model: str = dataclasses.field(
         default="r-1",
         metadata={"choices": list(PARSE_MODELS),
                   "help": "underlying Parse model: r-1 (default Dec 7 2026), r-1-mini, or legacy"})
     citations: bool = dataclasses.field(
-        default=False,
+        default=True,
         metadata={"help": "enable per-field citations (kept in raw; unwrapped in read())"})
     citation_model: str = dataclasses.field(
-        default="",
+        default="v2",
         metadata={"choices": list(CITATION_MODELS),
                   "help": "citation model pin: '' (server default), 'v1' or 'v2' (requires citations=True)"})
     citation_parent_block: str = dataclasses.field(
-        default="",
+        default="bbox_only",
         metadata={"choices": list(CITATION_PARENT_BLOCKS),
                   "help": "parentBlock mode when citations=True: '' (defaults to bbox_only), bbox_only or full"})
     system_prompt: str = dataclasses.field(
