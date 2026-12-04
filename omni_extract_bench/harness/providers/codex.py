@@ -1,8 +1,11 @@
-"""Codex: OpenAI's `codex exec` CLI running headlessly on a PDF in an isolated workspace,
-talking to OpenRouter (`OPENROUTER_API_KEY`).
+"""Codex: OpenAI's `codex exec` CLI running headlessly on a PDF in an isolated workspace.
+Talks directly to OpenAI by default (`OPENAI_API_KEY`), or to an OpenAI-compatible endpoint
+such as OpenRouter when `base_url` is set (`OPENROUTER_API_KEY` or `OPENAI_API_KEY`).
 
     oeb init codex > codex.yaml
-    oeb run --config codex.yaml --set system.codex.model=openai/gpt-6-luna"""
+    oeb run --config codex.yaml
+    oeb run --config codex.yaml --set system.codex.base_url=https://openrouter.ai/api/v1 \\
+        --set system.codex.model=openai/gpt-6-luna"""
 
 from __future__ import annotations
 
@@ -20,8 +23,7 @@ from .. import contract
 from . import _coding_harness
 
 BINARY = "codex"
-OPENROUTER_OPENAI_BASE = "https://openrouter.ai/api/v1"
-DEFAULT_MODEL = "openai/gpt-6-luna"
+DEFAULT_MODEL = "gpt-6-luna"
 EFFORTS = ("", "low", "medium", "high", "xhigh")
 DEFAULT_PROMPT = (
     "Extract structured data from `document.pdf` according to the JSON Schema in `schema.json` in the current working "
@@ -90,38 +92,60 @@ def _parse_jsonl(stdout: str) -> dict[str, Any]:
     }
 
 
-def _codex_config_toml(effort: str) -> str:
-    """Isolated `$CODEX_HOME/config.toml` routing Codex to OpenRouter with web search disabled."""
-    lines = [
-        'model_provider = "openrouter"',
-        'web_search = "disabled"',
-    ]
+def _resolve_auth(base_url: str) -> tuple[str, str]:
+    """Return `(env_key, api_key)` for `codex exec`: direct OpenAI when `base_url` is empty, else
+    `OPENROUTER_API_KEY` or `OPENAI_API_KEY`."""
+    if not base_url:
+        return "OPENAI_API_KEY", os.environ["OPENAI_API_KEY"]
+    if "openrouter.ai" in base_url.lower():
+        if key := os.environ.get("OPENROUTER_API_KEY"):
+            return "OPENROUTER_API_KEY", key
+        if key := os.environ.get("OPENAI_API_KEY"):
+            return "OPENAI_API_KEY", key
+        raise KeyError("OPENROUTER_API_KEY")
+    if key := os.environ.get("OPENAI_API_KEY"):
+        return "OPENAI_API_KEY", key
+    if key := os.environ.get("OPENROUTER_API_KEY"):
+        return "OPENROUTER_API_KEY", key
+    raise KeyError("OPENAI_API_KEY")
+
+
+def _codex_config_toml(effort: str, *, base_url: str = "", env_key: str = "OPENAI_API_KEY") -> str:
+    """Isolated `$CODEX_HOME/config.toml` with web search disabled and optional custom provider."""
+    lines: list[str] = ['web_search = "disabled"']
     if effort:
         lines.append(f'model_reasoning_effort = "{effort}"')
-    lines.extend(
-        [
-            "",
-            "[model_providers.openrouter]",
-            'name = "openrouter"',
-            f'base_url = "{OPENROUTER_OPENAI_BASE}"',
-            'env_key = "OPENROUTER_API_KEY"',
-            "",
-        ]
-    )
+    if base_url:
+        provider_name = "openrouter" if "openrouter.ai" in base_url.lower() else "custom"
+        lines.insert(0, f'model_provider = "{provider_name}"')
+        lines.extend(
+            [
+                "",
+                f"[model_providers.{provider_name}]",
+                f'name = "{provider_name}"',
+                f'base_url = "{base_url}"',
+                f'env_key = "{env_key}"',
+            ]
+        )
+    lines.append("")
     return "\n".join(lines)
 
 
 @dataclasses.dataclass(frozen=True)
 class Codex(contract.Extractor):
-    """Codex CLI (`codex exec`) extracting fields from a PDF in an isolated temporary workspace via OpenRouter."""
+    """Codex CLI (`codex exec`) extracting fields from a PDF in an isolated temporary workspace."""
 
     name: ClassVar[str] = "codex"
-    keys: ClassVar[tuple[str, ...]] = ("OPENROUTER_API_KEY",)
+    keys: ClassVar[tuple[str, ...]] = ("OPENAI_API_KEY",)
     workers: ClassVar[int] = 16
 
     model: str = dataclasses.field(
         default=DEFAULT_MODEL,
-        metadata={"help": "OpenRouter model slug (e.g. openai/gpt-6-luna or openai/gpt-6-sol)"},
+        metadata={"help": "model id (e.g. gpt-6-luna directly, or openai/gpt-6-luna via OpenRouter)"},
+    )
+    base_url: str = dataclasses.field(
+        default="",
+        metadata={"help": "empty for direct OpenAI API; or an OpenAI-compatible endpoint such as https://openrouter.ai/api/v1"},
     )
     effort: str = dataclasses.field(
         default="",
@@ -138,7 +162,9 @@ class Codex(contract.Extractor):
 
     def __post_init__(self) -> None:
         if not isinstance(self.model, str) or not self.model.strip():
-            raise ValueError(f"model is a non-empty OpenRouter model slug; not {self.model!r}.")
+            raise ValueError(f"model is a non-empty model id; not {self.model!r}.")
+        if not isinstance(self.base_url, str):
+            raise ValueError(f"base_url is a string; not {type(self.base_url).__name__}.")
         if self.effort not in EFFORTS:
             raise ValueError(f'effort is "" or one of low, medium, high, xhigh; not {self.effort!r}.')
         if type(self.citations) is not bool:
@@ -146,12 +172,21 @@ class Codex(contract.Extractor):
         if not isinstance(self.prompt, str) or not self.prompt.strip():
             raise ValueError("prompt must be a non-empty string.")
 
+    def missing_keys(self) -> list[str]:
+        """Direct OpenAI requires OPENAI_API_KEY; custom `base_url` accepts OPENROUTER_API_KEY or OPENAI_API_KEY."""
+        if not self.base_url:
+            return [] if os.environ.get("OPENAI_API_KEY") else ["OPENAI_API_KEY"]
+        if os.environ.get("OPENROUTER_API_KEY") or os.environ.get("OPENAI_API_KEY"):
+            return []
+        return ["OPENROUTER_API_KEY"] if "openrouter.ai" in self.base_url.lower() else ["OPENAI_API_KEY"]
+
     def extract(self, pdf: Path, schema: dict, *, timeout: float) -> adapter.Call:
         if shutil.which(BINARY) is None:
             raise FileNotFoundError(f"{BINARY!r} CLI not found on PATH; install `@openai/codex`.")
 
         clock = adapter.Budget(timeout)
-        api_key = os.environ["OPENROUTER_API_KEY"]
+        base_url = self.base_url.rstrip("/")
+        env_key, api_key = _resolve_auth(base_url)
         version = _coding_harness.cli_version(BINARY)
 
         with tempfile.TemporaryDirectory(prefix="oeb-codex-", ignore_cleanup_errors=True) as tmp:
@@ -163,7 +198,10 @@ class Codex(contract.Extractor):
 
             codex_home = home / ".codex"
             codex_home.mkdir(parents=True, exist_ok=True)
-            (codex_home / "config.toml").write_text(_codex_config_toml(self.effort), encoding="utf-8")
+            (codex_home / "config.toml").write_text(
+                _codex_config_toml(self.effort, base_url=base_url, env_key=env_key),
+                encoding="utf-8",
+            )
             last_msg_path = home / "last_message.txt"
 
             # Note: inside Linux containers running as root (dropped to `agent`), Landlock/bwrap sandboxing can fail.
@@ -187,7 +225,7 @@ class Codex(contract.Extractor):
             ]
             extra_env = {
                 "CODEX_HOME": str(codex_home),
-                "OPENROUTER_API_KEY": api_key,
+                env_key: api_key,
             }
             result = _coding_harness.run_cli(
                 cmd,
@@ -199,8 +237,9 @@ class Codex(contract.Extractor):
             )
 
             events = _parse_jsonl(result.stdout)
+            price_model = self.model if "/" in self.model else f"openai/{self.model}"
             usd = _coding_harness.price_openrouter_tokens(
-                self.model,
+                price_model,
                 input_tokens=events["input_tokens"],
                 cached_input_tokens=events["cached_input_tokens"],
                 cache_write_input_tokens=events["cache_write_input_tokens"],
@@ -219,7 +258,7 @@ class Codex(contract.Extractor):
             errored = result.exit_code != 0 or bool(events["last_error"])
             err_detail = events["last_error"] or result.stderr.strip()[-400:] or result.stdout.strip()[-400:] or f"exit {result.exit_code}"
             if errored and _coding_harness.is_account_error(f"{err_detail}\n{result.stderr[-400:]}"):
-                raise RuntimeError(f"codex OpenRouter account/auth error (stopping run): {err_detail}")
+                raise RuntimeError(f"codex API account/auth error (stopping run): {err_detail}")
 
             output_file = work / "output.json"
             output_text: str | None = None
