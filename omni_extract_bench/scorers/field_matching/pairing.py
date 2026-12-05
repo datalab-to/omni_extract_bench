@@ -6,6 +6,7 @@ sides.
 - `_worth_if_paired`: prices one candidate pair, pairing again one level down for nested arrays."""
 from __future__ import annotations
 
+from collections import defaultdict
 from collections.abc import Hashable
 from typing import NamedTuple
 
@@ -313,8 +314,8 @@ def align(gold: Leaves, pred: Leaves, ordered: frozenset = frozenset()) -> tuple
 
 
 def _arrays_at_depth(leaves: Leaves, depth: int) -> dict[Address, Leaves]:
-    groups: dict[Address, Leaves] = {}
+    groups: defaultdict[Address, Leaves] = defaultdict(dict)
     for address, value in leaves.items():
         if len(address) > depth and address[depth][0] == INDEX:
-            groups.setdefault(address[:depth], {})[address] = value
+            groups[address[:depth]][address] = value
     return groups
