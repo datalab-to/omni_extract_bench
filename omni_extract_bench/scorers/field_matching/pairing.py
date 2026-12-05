@@ -290,10 +290,15 @@ def align(gold: Leaves, pred: Leaves, ordered: frozenset = frozenset()) -> tuple
             gold_rows = _extract_rows_at(gold_groups[prefix], prefix, ordered)
             pred_rows = _extract_rows_at(pred_groups[prefix], prefix, ordered)
             paired = {i: j for i, j, _, _ in _best_pairing(pred_rows, gold_rows, scale, inexact)}
-            for i in pred_rows:
-                j = paired.get(i, i if isinstance(i, str) else f"p{i}")
-                if i != j:
-                    moved[prefix + ((INDEX, i),)] = prefix + ((INDEX, j),)
+            for pred_index in pred_rows:
+                if pred_index in paired:
+                    aligned_index = paired[pred_index]
+                elif isinstance(pred_index, str):
+                    continue  # This unmatched row already has a prediction-only label.
+                else:
+                    aligned_index = f"p{pred_index}"
+                if aligned_index != pred_index:
+                    moved[prefix + ((INDEX, pred_index),)] = prefix + ((INDEX, aligned_index),)
 
         # Sibling arrays have disjoint addresses. Apply all their row moves together,
         # preserving leaf iteration order for tie-breaking at the next depth.
