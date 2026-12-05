@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Hashable
+from itertools import chain
 from typing import NamedTuple
 
 from . import matching as OM
@@ -275,7 +276,7 @@ def align(gold: Leaves, pred: Leaves, ordered: frozenset = frozenset()) -> tuple
     renamed_any = False
     paired_array = False
     # Renumbering can change array addresses, but preserves their depths and order policy.
-    arrays = _find_arrays(list(gold) + list(pred))
+    arrays = _find_arrays(chain(gold, pred))
     depths = sorted({len(prefix) for prefix in arrays if node_key(prefix) not in ordered})
     for depth in depths:
         gold_groups = _arrays_at_depth(gold, depth)
@@ -311,7 +312,7 @@ def align(gold: Leaves, pred: Leaves, ordered: frozenset = frozenset()) -> tuple
             pred = renamed
             renamed_any = True
             if depth != depths[-1]:
-                arrays = _find_arrays(list(gold) + list(pred))
+                arrays = _find_arrays(chain(gold, pred))
     # Pairing an array returns a separate leaf map even when all its indices agree.
     if paired_array and not renamed_any:
         pred = pred.copy()
