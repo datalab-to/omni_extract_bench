@@ -94,6 +94,16 @@ report("an empty prediction charges every gold element",
 report("an empty gold charges every predicted element",
        parts(G, {"steps": []}, STEPS) == (0, 3))
 
+print("\nObject rows inside arrays of arrays, with reordered parents")
+gold = {"groups": [{"id": "a", "rows": [[{"v": 1}, {"v": 2}]]},
+                   {"id": "b", "rows": [[{"v": 3}]]}]}
+pred = {"groups": [{"id": "b", "rows": [[{"v": 3}]]},
+                   {"id": "a", "rows": [[{"v": 2}, {"v": 4}]]}]}
+r = score(pred, gold)
+report("only object rows count, with one nested row missing and one invented",
+       (r["gold_rows"], r["pred_rows"], r["matched_rows"]) == (5, 5, 4)
+       and (r["matched"], r["unfound"], r["invented_item"]) == (4, 1, 1))
+
 print("\nDuplicates and objects inside an ordered array")
 DUP = {"xs": ["x", "x", "y"]}
 XS = ["xs"]
