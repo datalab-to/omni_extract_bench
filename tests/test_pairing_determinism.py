@@ -18,7 +18,7 @@ _sys.path.insert(0, _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)
 from tests.approximate import approximate                  # noqa: E402
 from omni_extract_bench.scorers.field_matching.documents import KEY  # noqa: E402
 from omni_extract_bench.scorers.field_matching.compare import score  # noqa: E402
-from omni_extract_bench.scorers.field_matching.pairing import Row, _content_key, _extract_rows_at  # noqa: E402
+from omni_extract_bench.scorers.field_matching.pairing import Row, _content_key, _extract_rows_at, align  # noqa: E402
 from omni_extract_bench.scorers.field_matching.documents import flatten  # noqa: E402
 
 FAILS = []
@@ -82,6 +82,13 @@ def disagreement(gold, pred, variants, schema, **kw):
         r = score({"r": variant}, {"r": gold}, schema, **kw)
         moved |= {k for k in base if r[k] != base[k]}
     return moved, base
+
+
+prediction = flatten({"rows": [{"value": "A"}]})
+gold = prediction.copy()
+aligned, _ = align(gold, prediction)
+aligned.clear()
+report("editing the aligned rows leaves the original prediction available", prediction == gold)
 
 
 print("Every reported field survives reordering the rows")
