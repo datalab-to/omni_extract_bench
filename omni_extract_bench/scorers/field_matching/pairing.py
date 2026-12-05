@@ -271,37 +271,41 @@ def align(gold: Leaves, pred: Leaves, ordered: frozenset = frozenset()) -> tuple
     """
     inexact: list = []
     scale = 1 + len(pred)
-    done: set[Address] = set()
-    while True:
-        todo = [n for n in _find_arrays(list(gold) + list(pred)) if n not in done]
-        if not todo:
-            return pred, inexact
-        depth = len(todo[0])
-        for node in [n for n in todo if len(n) == depth]:
-            done.add(node)
-            if node_key(node) in ordered:
+    # Renumbering changes index values, but preserves the depths of all index steps.
+    depths = sorted({d for leaves in (gold, pred) for address in leaves
+                     for d, step in enumerate(address) if step[0] == INDEX})
+    for depth in depths:
+        gold_groups = _arrays_at_depth(gold, depth)
+        pred_groups = _arrays_at_depth(pred, depth)
+        moved: dict[Address, Address] = {}
+        for prefix in _find_arrays(list(gold) + list(pred)):
+            if len(prefix) != depth or prefix not in pred_groups or prefix not in gold_groups:
                 continue
-            pred = _align_one(gold, pred, node, scale, inexact, ordered)
+            if node_key(prefix) in ordered:
+                continue
+            gold_rows = _extract_rows_at(gold_groups[prefix], prefix, ordered)
+            pred_rows = _extract_rows_at(pred_groups[prefix], prefix, ordered)
+            paired = {i: j for i, j, _, _ in _best_pairing(pred_rows, gold_rows, scale, inexact)}
+            for i in pred_rows:
+                j = paired.get(i, i if isinstance(i, str) else f"p{i}")
+                if i != j:
+                    moved[prefix + ((INDEX, i),)] = prefix + ((INDEX, j),)
+
+        # Sibling arrays have disjoint addresses. Apply all their row moves together,
+        # preserving leaf iteration order for tie-breaking at the next depth.
+        if moved:
+            end = depth + 1
+            renamed: Leaves = {}
+            for address, value in pred.items():
+                row = moved.get(address[:end])
+                renamed[address if row is None else row + address[end:]] = value
+            pred = renamed
+    return pred, inexact
 
 
-def _align_one(gold: Leaves, pred: Leaves, prefix: Address, scale: int,
-               inexact: list, ordered: frozenset) -> Leaves:
-    """Renumbers one array: a paired predicted row takes its partner's index, and an unpaired one gets its
-    own label (`p2`), so an invented row is counted against the system rather than passing as a wrong
-    real row or being dropped for free."""
-    gold_rows = _extract_rows_at(gold, prefix, ordered)
-    pred_rows = _extract_rows_at(pred, prefix, ordered)
-    if not gold_rows or not pred_rows:
-        return pred
-    remap = {i: j for i, j, _m, _sh in _best_pairing(pred_rows, gold_rows, scale, inexact)}
-
-    d = len(prefix)
-    out: Leaves = {}
-    for a, v in pred.items():
-        if len(a) > d and a[:d] == prefix and a[d][0] == INDEX:
-            i = a[d][1]
-            fresh = i if isinstance(i, str) else f"p{i}"
-            out[a[:d] + ((INDEX, remap.get(i, fresh)),) + a[d + 1:]] = v
-        else:
-            out[a] = v
-    return out
+def _arrays_at_depth(leaves: Leaves, depth: int) -> dict[Address, Leaves]:
+    groups: dict[Address, Leaves] = {}
+    for address, value in leaves.items():
+        if len(address) > depth and address[depth][0] == INDEX:
+            groups.setdefault(address[:depth], {})[address] = value
+    return groups
