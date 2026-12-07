@@ -1,5 +1,26 @@
 # Changelog
 
+## 1.5.1 - 2026-12-07
+
+New:
+
+- `claude-code` and `codex` adapters run Claude Code and Codex headlessly on each document, through
+  OpenRouter or a direct API key.
+- `datalab`: `skip_cache` asks Datalab for a fresh answer instead of the one it stored for an earlier
+  run on the same account; `citation_granularity` (`block` or `phrase`) sets how fine citations are.
+- `llamaextract`: LlamaExtract v2 options (`tier`, `effort`, `version`, `parse_tier`, citations,
+  confidence scores) and per-job credit tracking.
+- `extend`: `base_processor`, `citations`, `parse_engine` and related options. Descriptions and enums
+  on array items are kept.
+
+Changed:
+
+- `oeb init <system>` defaults for `extend`, `reducto`, `llamaextract`, `claude-code` and `codex`
+  match the published citations-enabled benchmark runs.
+- `reducto` uses Extract v4 and Deep Extract v3 or v4 (`deep_extract` is on by default; the removed
+  `v2` model is gone), parses with `r-1`, uses citations v2 and reports per-page billing.
+- An Extend run that is out of credits fails with HTTP 402.
+
 ## 1.5.0 - 2026-11-04
 
 New:
