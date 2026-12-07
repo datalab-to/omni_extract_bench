@@ -9,8 +9,8 @@
 This repository contains a way to benchmark extraction systems using our deterministic field-matching scorer and dataset as well as your own. Concretely, this repository holds:
 
 - the scorer, which works on its own: a prediction its ground truth and its schema as input, the scoring as output;
-- the benchmark: run over our dataset on [Hugging Face](https://huggingface.co/datasets/datalab-to/omni_extract_bench), or
-  your own; and
+- the benchmark: run over our datasets on Hugging Face ([OmniExtractBench](https://huggingface.co/datasets/datalab-to/omni_extract_bench), [ExtractBenchPro-Flat](https://huggingface.co/datasets/datalab-to/extractbenchpro-flat)), or
+  any dataset of your own in the same layout; and
 - the systems: different registered systems that you can easily evaluate. 
 
 Contents:
@@ -100,6 +100,12 @@ oeb run --config datalab.yaml --set system.datalab.mode=accurate --set rows.limi
 ```
 
 `oeb run` shows the plan and asks before calling any system.
+
+Any dataset in the same layout (`manifest.parquet`, PDFs, and gold JSONs — see [your own dataset](https://github.com/datalab-to/omni_extract_bench/blob/main/docs/API.md#your-own-dataset)) runs the same way by pointing `dataset` at a local folder or Hugging Face repo, such as [ExtractBenchPro-Flat](https://huggingface.co/datasets/datalab-to/extractbenchpro-flat):
+
+```bash
+oeb run --config datalab.yaml --set dataset=hf://datasets/datalab-to/extractbenchpro-flat --out runs/
+```
 
 ### Run folder shape
 
