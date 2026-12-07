@@ -1,54 +1,53 @@
-# Publishing to PyPI. Triggered by pushing a version tag, whose version must be the one
-# `pyproject.toml` already declares -- the job refuses the two if they disagree, because a
-# wheel named after the wrong version cannot be taken back off PyPI.
+# Merging a version bump to main is the release. When the version has no tag:
+#   1. plan: CHANGELOG.md must have a section for it (its notes become the GitHub release notes);
+#   2. build: test, then build the package once and keep the files as an artifact;
+#   3. publish: uploads with PyPI trusted publishing, which names this file (release.yml) and the pypi
+#      environment; keep both (files already on PyPI are skipped);
+#   4. finish: create the v<version> tag at this commit and the GitHub release.
+# Any other push is a no-op, and manual runs work only on main.
 #
-# No API token: PyPI is configured to trust this repository and this workflow file, and the
-# `id-token` permission below is what lets the action prove it is them.
-name: release
+# If an upload fails partway, use "Re-run failed jobs" on the same run: it uploads the files
+# that were already built. A new run rebuilds them, and a rebuilt file can differ from the one
+# already on PyPI, which then rejects it.
+#
+# From datalab-to/.github's workflow-templates/release.yml; the plan and finish steps are shared.
+# The version comes from pyproject.toml.
+name: Release
 
-# Tag push only. A `release: published` trigger alongside this one would fire a second time
-# for the usual "push the tag, then write the release notes" sequence, and that second upload
-# fails on a filename PyPI already has -- a red run for a release that actually succeeded.
-# `workflow_dispatch` is a DRY RUN: it builds, tests and checks the artifacts but does not
-# publish (see the `if` on the publish job). Use it to see a release go green before the tag
-# exists, because a tag that fails halfway can leave a version burned on PyPI.
 on:
   push:
-    tags: ["v*"]
+    branches: [main]
+    paths: [pyproject.toml, CHANGELOG.md]
   workflow_dispatch:
 
-permissions:
-  contents: read
+permissions: {}
+
+# Queue every release; by default a newer pending run would cancel an older one.
+concurrency:
+  group: release
+  cancel-in-progress: false
+  queue: max
 
 jobs:
+  plan:
+    uses: datalab-to/.github/.github/workflows/release-plan.yml@0aea7c999c1ec0db47ca3cb1091df2cc4b58f628
+    permissions:
+      contents: read
+
   build:
+    needs: plan
+    if: needs.plan.outputs.release == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
-      # Read the declared version from pyproject itself rather than `uv version --short`:
-      # that subcommand reports the PROJECT version only on uv >= 0.7, and on older uv the
-      # same command prints uv's OWN version instead -- so a drifting toolchain would quietly
-      # compare the tag against the wrong number.
-      - name: Check the tag against the declared version
-        if: startsWith(github.ref, 'refs/tags/')
-        run: |
-          declared=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml","rb"))["project"]["version"])')
-          tag=${GITHUB_REF_NAME#v}
-          echo "tag=$tag declared=$declared"
-          if [ "$declared" != "$tag" ]; then
-            echo "::error::tag $GITHUB_REF_NAME does not match version $declared in pyproject.toml. Bump the version, or move the tag." >&2
-            exit 1
-          fi
+      - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
 
-      # The scorer decides published numbers, so a release that cannot pass its own tests is
-      # not one to ship. `benchmark` brings the adapters and huggingface_hub, so every test
-      # runs; none needs network or credentials. Python 3.12, the oldest `requires-python`
-      # admits. `--no-sources` installs omni-bench-core from PyPI, as a user would.
-      # A venv, not `--system`: the runner's Python is Debian's, which refuses installs into
-      # itself under PEP 668 ("externally managed"). Activating it here means pytest below
-      # runs on the interpreter that has the extras.
       - name: Install and test
         run: |
           uv venv --python 3.12
@@ -56,11 +55,11 @@ jobs:
           uv pip install --no-sources -e ".[benchmark]" --group test
           pytest -n auto
 
-      - run: uv build
+      - name: Build
+        run: |
+          uv python install 3.12
+          uv build
 
-      # A source distribution that swept in the benchmark corpus is the failure this guards
-      # against: PyPI takes nothing over 100 MB, and finding that out mid-upload leaves the
-      # wheel published and the sdist not.
       - name: Check the artifacts
         run: |
           uvx twine check dist/*
@@ -70,44 +69,51 @@ jobs:
             exit 1
           fi
 
-      # The tag matched what pyproject declared; this checks the files that actually built
-      # carry that version too, which is what PyPI indexes and nobody can rename afterwards.
+      # PyPI indexes the files by the version in their names, so it must be the one being released.
       - name: Check the built version
-        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
         run: |
-          tag=${GITHUB_REF_NAME#v}
           ls -l dist
           for f in dist/*; do
             case "$(basename "$f")" in
-              *-"$tag"-*.whl|*-"$tag".tar.gz) ;;
-              *) echo "::error::$(basename "$f") is not version $tag" >&2; exit 1 ;;
+              *-"$VERSION"-*.whl|*-"$VERSION".tar.gz) ;;
+              *) echo "::error::$(basename "$f") is not version $VERSION" >&2; exit 1 ;;
             esac
           done
 
-      # The distributions only. `uv build` leaves a `.gitignore` in dist/, and while the
-      # upload action skips hidden files by default, naming what to carry means the publish
-      # job cannot be handed anything that is not a distribution.
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: dist
           path: |
             dist/*.whl
             dist/*.tar.gz
+          if-no-files-found: error
 
   publish:
-    needs: build
+    needs: [plan, build]
     runs-on: ubuntu-latest
-    # Only a tag publishes. A manual run stops after `build`, so `workflow_dispatch` is a
-    # dry run rather than a way to put whatever is on main onto PyPI without a version check.
-    if: startsWith(github.ref, 'refs/tags/')
-    # PyPI's trusted-publisher entry may name an environment. If it does, this must be that
-    # name; if it leaves the field blank, any environment is accepted and this is free.
+    timeout-minutes: 10
+    # The environment PyPI's trusted publisher names.
     environment: pypi
     permissions:
+      contents: read
       id-token: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: dist
           path: dist/
-      - uses: pypa/gh-action-pypi-publish@release/v1
+
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          skip-existing: true
+
+  finish:
+    needs: [plan, publish]
+    uses: datalab-to/.github/.github/workflows/release-finish.yml@0aea7c999c1ec0db47ca3cb1091df2cc4b58f628
+    with:
+      tag: ${{ needs.plan.outputs.tag }}
+      notes: ${{ needs.plan.outputs.notes }}
+    permissions:
+      contents: write
