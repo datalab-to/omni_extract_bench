@@ -24,6 +24,7 @@ oeb init datalab > datalab.yaml                                   # a config at 
 oeb run --config datalab.yaml --set rows.sample=20 --out runs/    # predict, then grade: a new run
 oeb run --config datalab.yaml --set 'rows.only=[invoice-1, invoice-2]'
 oeb run --config datalab.yaml --set dataset=my-dataset/           # another dataset
+oeb run --config datalab.yaml --set dataset=hf://datasets/datalab-to/extractbenchpro-flat
 oeb run --config runs/<run>/config.yaml                           # the same question again, as a new run
 ```
 
@@ -174,9 +175,9 @@ oeb systems              # every system
 oeb systems datalab      # one system's options, their defaults, and the key it needs
 ```
 
-A system is a vendor (`datalab`, `reducto`, `extend`, `llamaextract`, `mistral`, `azure-cu`) or any OpenRouter
-model id (`openai/gpt-5.6-sol`), which the single-shot LLM adapter runs. Each reads its key from the environment,
-and a missing key is refused before any call.
+A system is a vendor or coding harness (`datalab`, `reducto`, `extend`, `llamaextract`, `mistral`, `azure-cu`,
+`claude-code`, `codex`) or any OpenRouter model id (`openai/gpt-5.6-sol`), which the single-shot LLM adapter runs.
+Each reads its key from the environment, and a missing key is refused before any call.
 
 ### Your own adapter
 
@@ -247,7 +248,7 @@ my-dataset/
 | `suite` | optional: the kind of document, such as `"invoices"`. Field matching's summary is broken down by it. A missing column, or an empty or null value, is `"other"` |
 | `doc_path` | the PDF's path, relative to the dataset folder. Several rows may share one PDF |
 | `gt_path` | the gold file's path, relative to the dataset folder, named `<doc_id>.json` |
-| `schema` | the JSON Schema, as a JSON string (`json.dumps(schema)`), a non-empty object |
+| `schema` | the JSON Schema, as a JSON string (`json.dumps(schema)`) or UTF-8 JSON bytes, a non-empty object |
 | `pages`, `scanned`, `gold_chars`, `table_rows`, `num_values`, `num_null`, `max_depth` | optional: what describes the document, computed without a model by `oeb stats` (below; `omni_extract_bench.stats` defines each one). `table_rows` lists the rows of each array of objects in the gold, largest first (`[540, 12]`). Each line of field matching's `scores.jsonl` carries them under `row`, so scores can be sliced by them |
 
 Any other column is kept, unread, in each row's `extra`, for scorers of your own. A gold file is one JSON object,
