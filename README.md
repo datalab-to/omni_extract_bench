@@ -304,27 +304,36 @@ oeb predict --system datalab --doc invoice.pdf --schema schema.json --options '{
 
 ## Results
 
-Every system on our dataset, 620 documents. Accuracy is the matched addresses over the addresses either document
-used. The other columns are the share of addresses that fell short in each way, so a row sums to 100.
+Every system on OmniExtractBench v1.1 (620 documents, 20,001 pages), run with citations enabled and a uniform 1,800 s per-document timeout, scored with `field_matching`. Accuracy is the matched addresses over the addresses either document used; failed documents count as 0. The other columns are the share of addresses that fell short in each way, so accuracy plus the five error columns sum to 100. Datalab prices show the 25% data-sharing rate alongside list price; competitor API prices reflect billed PAYG credits per 1,000 answered pages; coding agent prices amortize LLM spend plus sandbox compute over answered pages. Per-document scores and cost metadata are in [`results.parquet` on Hugging Face](https://huggingface.co/datasets/datalab-to/omni_extract_bench/viewer/results).
 
-| system | setting | accuracy | misread | unfound | fabricated | invented item | invented field |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Datalab | accurate | 93.85 | 3.10 | 1.64 | 0.73 | 0.69 | 0.00 |
-| Datalab | balanced | 93.48 | 2.93 | 2.05 | 0.77 | 0.75 | 0.02 |
-| Reducto | deep_extract v2 | 93.47 | 3.23 | 1.59 | 0.99 | 0.71 | 0.00 |
-| Claude | Opus 5 | 90.96 | 2.33 | 4.91 | 1.22 | 0.58 | 0.00 |
-| Extend | extraction_performance | 90.17 | 3.23 | 1.69 | 0.88 | 4.01 | 0.00 |
-| LlamaExtract | agentic_plus | 87.94 | 3.85 | 2.53 | 5.14 | 0.54 | 0.00 |
-| Gemini | 3.7 Flash | 86.79 | 2.89 | 8.10 | 1.71 | 0.51 | 0.00 |
-| GPT | 5.6 Sol | 83.85 | 2.98 | 11.88 | 0.63 | 0.66 | 0.00 |
-| Mistral | OCR 4.1 | 76.78 | 6.11 | 12.73 | 1.87 | 0.88 | 1.63 |
-| Azure Content Understanding | gpt-4.1-mini | 61.08 | 6.15 | 27.80 | 1.06 | 3.28 | 0.63 |
+| system | setting | USD / 1k pages | accuracy | coverage | misread | unfound | fabricated | invented item | invented field |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Datalab | Lumen Extract accurate | $11.25 ($15 list) | 95.27 | 100.0% | 2.10 | 1.43 | 0.68 | 0.51 | 0.01 |
+| Datalab | Lumen Extract balanced | $5.625 ($7.50 list) | 94.98 | 100.0% | 2.23 | 1.68 | 0.54 | 0.57 | 0.00 |
+| Codex | GPT-6.2 Sol (medium) | $6.37 | 94.95 | 100.0% | 2.19 | 1.80 | 0.61 | 0.45 | 0.00 |
+| Claude Code | Opus 5.5 | $11.35 | 94.94 | 99.7% | 2.24 | 1.63 | 0.75 | 0.44 | 0.00 |
+| Reducto | Deep Extract v3 | $40.00 | 94.57 | 100.0% | 2.70 | 1.65 | 0.62 | 0.45 | 0.00 |
+| Extend | Operator (parse 2.5.0) | $60.00 | 94.47 | 99.7% | 2.64 | 1.62 | 0.85 | 0.41 | 0.00 |
+| Claude Code | Sonnet 5.5 | $4.33 | 93.74 | 100.0% | 2.79 | 2.62 | 0.51 | 0.33 | 0.00 |
+| LlamaExtract | Agentic Plus | $89.28 | 93.25 | 99.2% | 2.84 | 2.65 | 0.85 | 0.41 | 0.00 |
+| LlamaExtract | Agentic | $37.50 | 92.84 | 98.7% | 2.74 | 2.85 | 0.87 | 0.71 | 0.00 |
+| Claude Code | Haiku 5.5 | $1.68 | 92.07 | 97.7% | 2.66 | 4.07 | 0.61 | 0.50 | 0.10 |
+| Codex | GPT-6 Luna (medium) | $1.12 | 91.22 | 99.5% | 3.37 | 3.76 | 0.59 | 0.87 | 0.20 |
+| Reducto | Extract v4 | $20.00 | 75.99 | 95.8% | 3.11 | 19.50 | 0.82 | 0.58 | 0.00 |
 
 - misread: the address matches, but the value doesn't;
 - unfound: a ground-truth address the system didn't produce;
 - fabricated: the schema asks for it and the ground truth omits it, but the system produced it;
 - invented item: an address under an array item that has no partner in the ground truth; and
 - invented field: an address the schema never offered.
+
+Adapter settings used for the runs above (in `omni_extract_bench/harness/providers/`):
+
+- Extend Operator: `base_processor="extraction_operator"`, `parse_engine="parse_performance"`, `parse_engine_version="2.5.0"`, `citations=True`;
+- LlamaExtract Agentic / Agentic Plus: `tier="agentic"` / `"agentic_plus"`, default `effort=""`, `cite_sources=True`, `advanced_citations=True`;
+- Reducto Deep Extract v3 / Extract v4: `parse_model="r-1"`, `citations=True`, `citation_model="v2"`, `citation_parent_block="bbox_only"`, with `deep_extract=True`, `deep_extract_model="v3"` for Deep v3 and `deep_extract=False` for Extract v4;
+- Codex: `effort="medium"`, `citations=True`, `scan_dpi=0`; and
+- Claude Code: CLI default `effort=""`, `citations=True`, `max_budget_usd=15.0`, `scan_dpi=0`.
 
 ## Tests
 
