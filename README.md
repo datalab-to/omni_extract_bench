@@ -310,7 +310,11 @@ oeb predict --system datalab --doc invoice.pdf --schema schema.json --options '{
 
 ## Results
 
-Every system on OmniExtractBench v1.1 (620 documents, 20,001 pages), run with citations enabled and a uniform 1,800 s per-document timeout, scored with `field_matching`. Accuracy is the matched addresses over the addresses either document used; failed documents count as 0. The other columns are the share of addresses that fell short in each way, so accuracy plus the five error columns sum to 100. Datalab prices show the 25% data-sharing rate alongside list price; competitor API prices reflect billed PAYG credits per 1,000 answered pages; coding agent prices amortize LLM spend plus sandbox compute over answered pages. Per-document scores and cost metadata are in [`results.parquet` on Hugging Face](https://huggingface.co/datasets/datalab-to/omni_extract_bench/viewer/results).
+Every system below ran with citations enabled and a uniform 1,800 s per-document timeout, scored with `field_matching`. Accuracy is the matched addresses over the addresses either document used; failed documents count as 0. The other columns are the share of addresses that fell short in each way, so accuracy plus the five error columns sum to 100. Datalab prices show the 25% data-sharing rate alongside list price; competitor API prices reflect billed PAYG credits per 1,000 answered pages; coding agent prices amortize LLM spend plus sandbox compute over answered pages.
+
+### OmniExtractBench
+
+620 documents (20,001 pages), dataset v1.1. Per-document scores and cost metadata are in [`results.parquet` on Hugging Face](https://huggingface.co/datasets/datalab-to/omni_extract_bench/viewer/results).
 
 | system | setting | USD / 1k pages | accuracy | coverage | misread | unfound | fabricated | invented item | invented field |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -326,6 +330,25 @@ Every system on OmniExtractBench v1.1 (620 documents, 20,001 pages), run with ci
 | Claude Code | Haiku 5.5 | $1.68 | 92.07 | 97.7% | 2.66 | 4.07 | 0.61 | 0.50 | 0.10 |
 | Codex | GPT-6 Luna (medium) | $1.12 | 91.22 | 99.5% | 3.37 | 3.76 | 0.59 | 0.87 | 0.20 |
 | Reducto | Extract v4 | $20.00 | 75.99 | 95.8% | 3.11 | 19.50 | 0.82 | 0.58 | 0.00 |
+
+### ExtractBenchPro-Flat
+
+100 synthetic multi-page documents (2,622 pages) derived from LlamaIndex's ExtractBench Pro with every derived field flattened to printed or drawn values. Per-document scores and cost metadata are in [`results.parquet` on Hugging Face](https://huggingface.co/datasets/datalab-to/extractbenchpro-flat/viewer/results).
+
+| system | setting | USD / 1k pages | accuracy | coverage | misread | unfound | fabricated | invented item | invented field |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Codex | GPT-6.2 Sol (medium) | $23.88 | 98.32 | 100.0% | 1.04 | 0.33 | 0.11 | 0.21 | 0.00 |
+| Datalab | Lumen Extract accurate | $11.25 ($15 list) | 98.09 | 100.0% | 0.77 | 0.77 | 0.18 | 0.20 | 0.00 |
+| Datalab | Lumen Extract balanced | $5.625 ($7.50 list) | 94.61 | 100.0% | 1.95 | 2.90 | 0.15 | 0.39 | 0.00 |
+| Claude Code | Opus 5.5 | $96.75 | 90.83 | 92.0% | 0.68 | 8.30 | 0.06 | 0.14 | 0.00 |
+| Extend | Operator (parse 2.5.0) | $76.76 | 90.20 | 95.0% | 2.30 | 7.15 | 0.13 | 0.22 | 0.00 |
+| LlamaExtract | Agentic Plus | $90.00 | 88.58 | 97.0% | 5.03 | 6.15 | 0.06 | 0.19 | 0.00 |
+| Claude Code | Sonnet 5.5 | $44.46 | 88.56 | 93.0% | 1.92 | 9.29 | 0.08 | 0.15 | 0.00 |
+| LlamaExtract | Agentic | $37.50 | 85.24 | 95.0% | 5.97 | 8.54 | 0.08 | 0.18 | 0.00 |
+| Reducto | Deep Extract v3 | $40.00 | 83.45 | 100.0% | 5.01 | 9.95 | 0.13 | 1.47 | 0.00 |
+| Codex | GPT-6 Luna (medium) | $4.49 | 76.67 | 98.0% | 9.08 | 13.02 | 0.33 | 0.89 | 0.01 |
+| Claude Code | Haiku 5.5 | $17.16 | 67.71 | 82.0% | 1.75 | 30.38 | 0.06 | 0.10 | 0.00 |
+| Reducto | Extract v4 | $20.00 | 56.58 | 100.0% | 6.93 | 33.64 | 0.17 | 2.67 | 0.00 |
 
 - misread: the address matches, but the value doesn't;
 - unfound: a ground-truth address the system didn't produce;
