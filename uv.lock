@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.12"
 
 [[package]]
@@ -558,7 +558,7 @@ hub = [
 
 [[package]]
 name = "omni-extract-bench"
-version = "1.5.1"
+version = "1.5.2"
 source = { editable = "." }
 dependencies = [
     { name = "omni-bench-core" },

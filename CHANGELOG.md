@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.5.2 - 2026-12-08
+
+Changed:
+
+- Field-matching scoring is ~30% faster: sibling arrays at the same depth are aligned in one pass
+  and object rows are counted directly from aligned leaf addresses. Every score and per-address
+  verdict is unchanged.
+- Updated `README.md` (and PyPI project page) with the OmniExtractBench v1.1 and
+  ExtractBenchPro-Flat results tables, custom-dataset usage, and `docs/API.md` updates.
+
 ## 1.5.1 - 2026-12-07
 
 New:
