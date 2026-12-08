@@ -84,6 +84,15 @@ def disagreement(gold, pred, variants, schema, **kw):
     return moved, base
 
 
+row_array = {"type": "array", "items": _obj(value=STR)}
+gold = {"credits": [{"value": "A"}, {"value": "B"}],
+        "debits": [{"value": "X"}, {"value": "Y"}, {"value": "Z"}]}
+pred = {"credits": gold["credits"][::-1], "debits": gold["debits"][1:] + gold["debits"][:1]}
+result = score(pred, gold, _obj(credits=row_array, debits=row_array))
+report("both sibling arrays align when credits swap and debits rotate",
+       result["accuracy"] == 1.0, f"{result['matched']}/{result['total']} fields matched")
+
+
 print("Every reported field survives reordering the rows")
 rng = random.Random(17)
 moved_pred, moved_gold = set(), set()

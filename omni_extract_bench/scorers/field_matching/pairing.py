@@ -6,7 +6,9 @@ sides.
 - `_worth_if_paired`: prices one candidate pair, pairing again one level down for nested arrays."""
 from __future__ import annotations
 
+from collections import defaultdict
 from collections.abc import Hashable
+from itertools import chain
 from typing import NamedTuple
 
 from . import matching as OM
@@ -261,8 +263,8 @@ def align(gold: Leaves, pred: Leaves, ordered: frozenset = frozenset()) -> tuple
             _worth_if_paired(book A, book B)             are these the same book?
                 _best_pairing(A.chapters, B.chapters)    only the chapters can say
 
-    It works outside in, one depth at a time, and lists the arrays again after each depth, because
-    renumbering an outer array changes every address inside it. An `ordered` array is left as it is.
+    It works outside in, one depth at a time. When an outer row moves, its nested arrays are
+    located again before pairing the next depth. An `ordered` array is left as it is.
 
     >>> g = flatten({"r": [{"a": 1}, {"a": 2}]})
     >>> p = flatten({"r": [{"a": 2}, {"a": 1}]})       # right answer, rows swapped
@@ -271,37 +273,55 @@ def align(gold: Leaves, pred: Leaves, ordered: frozenset = frozenset()) -> tuple
     """
     inexact: list = []
     scale = 1 + len(pred)
-    done: set[Address] = set()
-    while True:
-        todo = [n for n in _find_arrays(list(gold) + list(pred)) if n not in done]
-        if not todo:
-            return pred, inexact
-        depth = len(todo[0])
-        for node in [n for n in todo if len(n) == depth]:
-            done.add(node)
-            if node_key(node) in ordered:
+    renamed_any = False
+    paired_array = False
+    # Renumbering can change array addresses, but preserves their depths and order policy.
+    arrays = _find_arrays(chain(gold, pred))
+    depths = sorted({len(prefix) for prefix in arrays if node_key(prefix) not in ordered})
+    for depth in depths:
+        gold_groups = _arrays_at_depth(gold, depth)
+        pred_groups = _arrays_at_depth(pred, depth)
+        moved: dict[Address, Address] = {}
+        for prefix in arrays:
+            if len(prefix) != depth or prefix not in pred_groups or prefix not in gold_groups:
                 continue
-            pred = _align_one(gold, pred, node, scale, inexact, ordered)
+            if node_key(prefix) in ordered:
+                continue
+            paired_array = True
+            gold_rows = _extract_rows_at(gold_groups[prefix], prefix, ordered)
+            pred_rows = _extract_rows_at(pred_groups[prefix], prefix, ordered)
+            paired = {i: j for i, j, _, _ in _best_pairing(pred_rows, gold_rows, scale, inexact)}
+            for pred_index in pred_rows:
+                if pred_index in paired:
+                    aligned_index = paired[pred_index]
+                elif isinstance(pred_index, str):
+                    continue  # This unmatched row already has a prediction-only label.
+                else:
+                    aligned_index = f"p{pred_index}"
+                if aligned_index != pred_index:
+                    moved[prefix + ((INDEX, pred_index),)] = prefix + ((INDEX, aligned_index),)
+
+        # Sibling arrays have disjoint addresses. Apply all their row moves together,
+        # preserving leaf iteration order for tie-breaking at the next depth.
+        if moved:
+            end = depth + 1
+            renamed: Leaves = {}
+            for address, value in pred.items():
+                row = moved.get(address[:end])
+                renamed[address if row is None else row + address[end:]] = value
+            pred = renamed
+            renamed_any = True
+            if depth != depths[-1]:
+                arrays = _find_arrays(chain(gold, pred))
+    # Pairing an array returns a separate leaf map even when all its indices agree.
+    if paired_array and not renamed_any:
+        pred = pred.copy()
+    return pred, inexact
 
 
-def _align_one(gold: Leaves, pred: Leaves, prefix: Address, scale: int,
-               inexact: list, ordered: frozenset) -> Leaves:
-    """Renumbers one array: a paired predicted row takes its partner's index, and an unpaired one gets its
-    own label (`p2`), so an invented row is counted against the system rather than passing as a wrong
-    real row or being dropped for free."""
-    gold_rows = _extract_rows_at(gold, prefix, ordered)
-    pred_rows = _extract_rows_at(pred, prefix, ordered)
-    if not gold_rows or not pred_rows:
-        return pred
-    remap = {i: j for i, j, _m, _sh in _best_pairing(pred_rows, gold_rows, scale, inexact)}
-
-    d = len(prefix)
-    out: Leaves = {}
-    for a, v in pred.items():
-        if len(a) > d and a[:d] == prefix and a[d][0] == INDEX:
-            i = a[d][1]
-            fresh = i if isinstance(i, str) else f"p{i}"
-            out[a[:d] + ((INDEX, remap.get(i, fresh)),) + a[d + 1:]] = v
-        else:
-            out[a] = v
-    return out
+def _arrays_at_depth(leaves: Leaves, depth: int) -> dict[Address, Leaves]:
+    groups: defaultdict[Address, Leaves] = defaultdict(dict)
+    for address, value in leaves.items():
+        if len(address) > depth and address[depth][0] == INDEX:
+            groups[address[:depth]][address] = value
+    return groups
