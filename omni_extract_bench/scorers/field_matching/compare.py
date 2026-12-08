@@ -136,14 +136,19 @@ def score(pred: Any, gold: Any, schema: Any,
     gold_rows = _object_rows(gold_leaves)
     pred_rows = _object_rows(pred_leaves)
 
-    total = len(union)               
+    total = len(union)
     asserted = len(pred_leaves)
-    accuracy = (matched / total) if total else 0.0
-    found = len(shared) / total if total else 0.0
-    read_right = matched / len(shared) if shared else 0.0
-    recall = matched / len(gold_leaves) if gold_leaves else 0.0
-    precision = matched / asserted if asserted else 0.0
-    f1 = (2 * precision * recall / (precision + recall)) if precision + recall else 0.0
+    if total == 0 and not skipped:
+        # Both sides asserted zero non-empty leaves (e.g. an empty filtered array or all-null
+        # object) with nothing skipped: exact empty-vs-empty agreement satisfies P1 identity.
+        accuracy = found = read_right = recall = precision = f1 = 1.0
+    else:
+        accuracy = (matched / total) if total else 0.0
+        found = len(shared) / total if total else 0.0
+        read_right = matched / len(shared) if shared else 0.0
+        recall = matched / len(gold_leaves) if gold_leaves else 0.0
+        precision = matched / asserted if asserted else 0.0
+        f1 = (2 * precision * recall / (precision + recall)) if precision + recall else 0.0
     per_address: list[Verdict] = []
     if verdicts:
         per_address = [Verdict(a, None, None, None, None, result="skipped_open_map")
