@@ -14,8 +14,9 @@ runs/
 *.partial.json
 .score_cache.json
 
-# agent worktrees and session state
-.claude/
+# agent worktrees and session state; the skills link is tracked
+.claude/*
+!.claude/skills
 
 # A local copy of the benchmark corpus: 846 MB of PDFs, for `--dataset benchmark`. Not ours to
 # commit, and `git add -A` in a clean checkout would stage all 1265 files of it.
