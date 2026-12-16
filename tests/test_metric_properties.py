@@ -174,7 +174,7 @@ for s in range(N_CASES):
     rnd = random.Random(s)
     g = rand_doc(rnd)
     r = fair_grade(copy.deepcopy(g), copy.deepcopy(g), {})
-    if r["total"] and abs(r["accuracy"] - 1.0) > 1e-9:
+    if abs(r["accuracy"] - 1.0) > 1e-9:
         ok = check("P1 identity", False, f"seed {s} -> {r['accuracy']}")
         break
 report("P1  identity: score(G,G) == 100", ok)

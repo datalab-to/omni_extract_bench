@@ -114,6 +114,7 @@ def score(pred: Any, gold: Any, schema: Any,
             "ref would be graded, while the same object written inline is skipped -- so this "
             "schema cannot be scored consistently. Flatten the recursion first."
         )
+    pred_missing = pred is None
     raw_gt, pred_raw = gold or {}, pred or {}
     gold = prep_ground_truth(raw_gt)
     pred = prep_prediction(pred_raw)
@@ -138,7 +139,7 @@ def score(pred: Any, gold: Any, schema: Any,
 
     total = len(union)
     asserted = len(pred_leaves)
-    if total == 0 and not skipped:
+    if total == 0 and not skipped and not pred_missing:
         # Both sides asserted zero non-empty leaves (e.g. an empty filtered array or all-null
         # object) with nothing skipped: exact empty-vs-empty agreement satisfies P1 identity.
         accuracy = found = read_right = recall = precision = f1 = 1.0

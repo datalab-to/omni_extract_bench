@@ -112,6 +112,11 @@ contributes a value per column while one invented field contributes one.
     precision  = matched / asserted          how much of what you said was true
     recall     = matched / gold              how much you recovered, inventions ignored
 
+When both sides assert zero values (`total == 0`), all reported ratios (`accuracy`, `precision`,
+`recall`, `f1`, `addresses_found`, `addresses_read_right`) are `1.0`, provided a prediction was
+given and no non-empty open map was skipped. If `pred` is `None` (no answer / failed document)
+or `total == 0` only because a populated open map was skipped, they are `0.0`.
+
 **Why `accuracy` and not `f1` or Jaccard.** Those are functions of `matched`, `|gold|` and
 `|asserted|` alone, so they cannot tell *misread* from *missed and invented elsewhere* — both
 score 0.5 under `f1`. `accuracy` scores them 0.5 and 0.3333, because it knows the first
