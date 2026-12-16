@@ -139,6 +139,18 @@ def test_a_refused_document_counts_as_zero(tmp_path):
     assert field_matching.summarize(map(json.loads, (folder / "scores.jsonl").read_text().splitlines()))["accuracy"] == 0.5
 
 
+def test_a_failed_empty_gold_document_still_counts_as_zero():
+    empty_gold = field_matching.Gold(
+        {"items": []},
+        {"type": "object", "properties": {"items": {"type": "array", "items": {"type": "string"}}}},
+    )
+    ok = field_matching.FieldMatching().score({"items": []}, empty_gold)
+    fail = field_matching.FieldMatching().score_failure(empty_gold)
+    assert ok.result["accuracy"] == 1.0 and ok.result["total"] == 0
+    assert all(fail.result[k] == 0.0 for k in ("accuracy", "precision", "recall", "f1", "addresses_found", "addresses_read_right"))
+    assert fail.result["total"] == 0
+
+
 def test_a_bug_in_read_stops_the_run_and_resuming_reads_the_kept_answer_with_no_call(tmp_path):
     b = benchmark.default(dataset(tmp_path / "ds"))
     READ_FIXED.clear()

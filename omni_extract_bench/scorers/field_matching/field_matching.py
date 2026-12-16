@@ -61,7 +61,8 @@ class FieldMatching(scorer.Scorer[data.Doc, Gold, dict[str, Any]]):
     def score_failure(self, gold: Gold) -> scorer.Score:
         """An empty extraction's score: every gold field unfound, and accuracy, precision, recall and f1 0, an
         empty gold's too."""
-        return self.score({}, gold)
+        got = compare.score(None, gold.extraction, gold.schema, verdicts=True)
+        return scorer.Score(got, [v._asdict() for v in got.pop("verdicts")])
 
     def row_fields(self, row: data.Doc) -> dict[str, Any]:
         """The suite, which the summary groups by, and the document's stats, to slice scores.jsonl by."""

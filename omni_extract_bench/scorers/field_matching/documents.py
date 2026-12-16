@@ -180,6 +180,15 @@ def _reading_order(address: Address) -> tuple:
                  for k, n in address)
 
 
+def _has_content(node: Any, absent: Callable[[Any], bool], at_root: bool = False) -> bool:
+    """True when `node` holds at least one non-absent leaf."""
+    if isinstance(node, dict) and node:
+        return any(_has_content(v, absent) for v in node.values())
+    if isinstance(node, list) and node:
+        return any(_has_content(x, absent) for x in node)
+    return not at_root and not absent(node)
+
+
 def flatten(node: Any, schema: Any = None, prefix: Address = (),
             skipped: list[Address] | None = None,
             absent: Callable[[Any], bool] = values.states_nothing) -> Leaves:
@@ -187,7 +196,7 @@ def flatten(node: Any, schema: Any = None, prefix: Address = (),
 
     A value that states nothing (`null`, `""`; see `values.states_nothing`) gets no address, so it
     counts for and against no one; `absent` replaces that judgement. An `additionalProperties` object
-    isn't graded: it is skipped, and its address added to `skipped`.
+    isn't graded: it is skipped, and its address added to `skipped` when it holds content.
 
     >>> for a, v in flatten({"date": "2024-03-31", "rows": [{"x": 1}],
     ...                      "note": None, "memo": ""}).items():
@@ -197,7 +206,7 @@ def flatten(node: Any, schema: Any = None, prefix: Address = (),
     """
     schema = unwrap_schema(schema) if isinstance(schema, dict) else {}
     if is_open_map(schema):
-        if skipped is not None:
+        if skipped is not None and _has_content(node, absent, at_root=not prefix):
             skipped.append(prefix)
         return {}
     out: Leaves = {}

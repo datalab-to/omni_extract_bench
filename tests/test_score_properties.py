@@ -319,8 +319,8 @@ for pred, gold in DEGENERATE:
 report(f"empty and degenerate containers do not crash or hang ({time.time()-t0:.2f}s)", ok, detail)
 
 ok = all(abs(ACC(copy.deepcopy(g), copy.deepcopy(g))["accuracy"] - 1) < 1e-9
-         for _, g in DEGENERATE if flatten(g))
-report("identity holds for degenerate shapes that contain any leaf", ok)
+         for _, g in DEGENERATE)
+report("identity holds for degenerate shapes", ok)
 
 print("\nNested arrays are order-free, and their weight is never over-counted")
 deep_gold = {"cube": [[[1.5, 2.5], [3.5, 4.5]], [[5.5, 6.5], [7.5, 8.5]]]}

@@ -197,4 +197,44 @@ for name, passed in absent_checks:
 if not all(c[1] for c in absent_checks):
     sys.exit(1)
 
+print("\nBoth sides empty (e.g. empty filtered array or all-null document) scores 1.0")
+EMPTY_S = {"type": "object", "properties": {
+    "filtered_transfers": {"type": "array", "items": {"type": "object", "properties": {"id": {"type": "string"}}}},
+    "note": {"type": ["string", "null"]}}}
+OPEN_ONLY_S = {"type": "object", "properties": {
+    "bag": {"type": "object", "additionalProperties": {"type": "string"}}}}
+MIXED_OPEN_S = {"type": "object", "properties": {
+    "filtered_transfers": {"type": "array", "items": {"type": "object", "properties": {"id": {"type": "string"}}}},
+    "bag": {"type": "object", "additionalProperties": {"type": "string"}}}}
+empty_both = _score_impl({"filtered_transfers": []}, {"filtered_transfers": []}, EMPTY_S)
+empty_nulls = _score_impl({"note": None}, {"note": None}, EMPTY_S)
+empty_mixed = _score_impl({"note": ""}, {"filtered_transfers": [], "note": None}, EMPTY_S)
+empty_missing_pred = _score_impl(None, {"filtered_transfers": []}, EMPTY_S)
+empty_hallucinated = _score_impl({"filtered_transfers": [{"id": "X"}]}, {"filtered_transfers": []}, EMPTY_S)
+open_only = _score_impl({"bag": {"a": "wrong"}}, {"bag": {"a": "right"}}, OPEN_ONLY_S)
+open_null_pred = _score_impl({"filtered_transfers": [], "bag": None}, {"filtered_transfers": []}, MIXED_OPEN_S)
+open_empty_pred = _score_impl({"filtered_transfers": [], "bag": {}}, {"filtered_transfers": []}, MIXED_OPEN_S)
+open_all_null_entries = _score_impl({"filtered_transfers": [], "bag": {"k": None}}, {"filtered_transfers": []}, MIXED_OPEN_S)
+empty_checks = [
+    ("empty array == empty array scores 1.0 with total 0",
+     empty_both["total"] == 0 and all(empty_both[k] == 1.0 for k in ("accuracy", "precision", "recall", "f1", "addresses_found", "addresses_read_right"))),
+    ("all-null == all-null scores 1.0 with total 0 (P1 + P9)",
+     empty_nulls["total"] == 0 and empty_nulls["accuracy"] == 1.0 and empty_nulls["f1"] == 1.0),
+    ("mixed empty spellings score 1.0 with total 0",
+     empty_mixed["total"] == 0 and empty_mixed["accuracy"] == 1.0 and empty_mixed["f1"] == 1.0),
+    ("pred=None (no answer) on an empty gold scores 0.0",
+     empty_missing_pred["total"] == 0 and all(empty_missing_pred[k] == 0.0 for k in ("accuracy", "precision", "recall", "f1", "addresses_found", "addresses_read_right"))),
+    ("hallucinating on an empty gold still scores 0.0",
+     empty_hallucinated["total"] == 1 and empty_hallucinated["accuracy"] == 0.0 and empty_hallucinated["f1"] == 0.0),
+    ("total == 0 only because an open map was skipped still scores 0.0",
+     open_only["total"] == 0 and open_only["skipped_open_maps"] == ["bag"] and open_only["accuracy"] == 0.0),
+    ("an empty or null open-map field beside an empty document does not block 1.0",
+     all(r["total"] == 0 and r["skipped_open_maps"] == [] and r["accuracy"] == 1.0
+         for r in (open_null_pred, open_empty_pred, open_all_null_entries))),
+]
+for name, passed in empty_checks:
+    print(f"  {'PASS' if passed else 'FAIL'}  {name}")
+if not all(c[1] for c in empty_checks):
+    sys.exit(1)
+
 sys.exit(0 if ok else 1)
