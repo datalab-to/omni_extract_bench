@@ -260,15 +260,12 @@ def _document_arrays(node: Any, prefix: Address = ()) -> list[Address]:
     return out
 
 
-def schema_map(schema: Any, prefix: Address = (),
-               _inherited: dict[str, Any] | None = None) -> dict[Address, dict]:
+def schema_map(schema: Any, prefix: Address = ()) -> dict[Address, dict]:
     """Every slot a schema declares, mapped from its node key to its unwrapped schema node.
 
-    Outer metadata (such as `description`, `title` or `evaluation_config`) on an `anyOf`/`oneOf`/`allOf`
-    wrapper takes precedence over the unwrapped branch (for example a generic `$ref` type). `evaluation_config`
-    is inherited from the nearest ancestor that sets it; scalar array `items` (at any nesting depth, such as
-    `matrix[*][*]`) also inherit `description` from their enclosing array when they don't set their own.
-    Nothing inside an `additionalProperties` object counts, since it isn't graded."""
+    Outer metadata (such as `description` or `title`) on an `anyOf`/`oneOf`/`allOf` wrapper takes precedence
+    over the unwrapped branch (for example a generic `$ref` type). Nothing inside an `additionalProperties`
+    object counts, since it isn't graded."""
     if isinstance(schema, dict) and is_open_map(schema):
         return {}
     inner = unwrap_schema(schema) if isinstance(schema, dict) else {}
@@ -279,22 +276,12 @@ def schema_map(schema: Any, prefix: Address = (),
         merged = inner | outer
     else:
         merged = inner
-    if _inherited:
-        merged = _inherited | merged
     props, item = merged.get("properties") or {}, merged.get("items")
     out: dict[Address, dict] = {prefix: merged} if prefix else {}
-    prop_inh = {"evaluation_config": merged["evaluation_config"]} if "evaluation_config" in merged else None
     for key, sub in props.items():
-        out.update(schema_map(sub, prefix + ((KEY, key),), prop_inh))
+        out.update(schema_map(sub, prefix + ((KEY, key),)))
     if item is not None:
-        item_inner = unwrap_schema(item) if isinstance(item, dict) else {}
-        item_has_props = bool(item_inner.get("properties"))
-        item_inh: dict[str, Any] = {}
-        if "evaluation_config" in merged:
-            item_inh["evaluation_config"] = merged["evaluation_config"]
-        if not item_has_props and "description" in merged:
-            item_inh["description"] = merged["description"]
-        out.update(schema_map(item, prefix + ((INDEX, None),), item_inh or None))
+        out.update(schema_map(item, prefix + ((INDEX, None),)))
     return out
 
 

@@ -271,10 +271,10 @@ or would require reading the field to decide how to compare it (§5.2).
 Opt-in binary similarity modes (`score(..., matcher=..., aligner=...)`, `FuzzyMatching`, and `LLMMatching`)
 sit beside the reference scorer and write to their own `<scorer>-<hash>/` folders so scores under different
 similarity rules are never mixed with default `field_matching`. Leaf decisions remain strictly binary (no
-partial credit), `drop_zero_match_rows=True` keeps §3.3's "one matching value" bar under decoupled alignment,
-and `matching_exact` reports `false` whenever an aligner prunes candidate edges (such as top-K vector search)
-or falls back to greedy. P8 (optimality) and P14 (pairing/scoring agreement) apply strictly to default exact
-matching and to coupled aligners without candidate pruning.
+partial credit), zero-match unordered rows are always un-paired so §3.3's "one matching value" bar still
+holds under decoupled alignment, and `matching_exact` reports `false` whenever an aligner actually prunes
+candidate edges or falls back to greedy. P8 (optimality) and P14 (pairing/scoring agreement) apply strictly
+to default exact matching and to coupled integer-weight aligners without candidate pruning.
 
 ## 11. Reading a score
 

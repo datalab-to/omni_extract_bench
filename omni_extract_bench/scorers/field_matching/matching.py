@@ -30,43 +30,42 @@ def _exact_ok(n, m, positives=None):
     return cells * EXACT_BYTES_PER_CELL <= positives * GREEDY_BYTES_PER_PAIR
 
 
-def sparse_pairs(pred_rows, gt_rows, weights, min_weight=0.0):
+def sparse_pairs(pred_rows, gt_rows, weights):
     """The exact maximum-weight pairing from a sparse weight matrix, without building a dense one.
 
     The sparse solver assigns every row of the smaller side, but this metric must be free to leave a row
-    unpaired. So each row gets a private escape column worth `eps > 0`, chosen strictly below
-    `w_min / (n + m + 1)` so no combination of escapes can ever outweigh a single surviving real edge
-    (scale-invariant across integer and continuous weights, breaking equal-sum ties consistently with the
-    dense solver)."""
+    unpaired. So each row gets a private escape column worth less than any real gain:
+    - for integer weights (`>= 1`), real weights are scaled by `n + m + 1` against escape weight `1`, so no
+      set of escapes outweighs one real unit; and
+    - for continuous float weights, blocks up to 2M cells solve directly via `optimal_pairs` (exact zero
+      escapes), and larger blocks use `eps = min(w_min / (n + m + 1), w_max * 1e-10 / max(n, 1))`."""
     n, m = weights.shape
     W = weights.tocsr().astype(_np.float64, copy=True)
     if W.nnz:
         if not _np.all(_np.isfinite(W.data)):
             raise ValueError("weight matrix contains NaN or Inf; filter or sanitize scores before matching")
-        cutoff = max(0.0, float(min_weight))
-        drop = W.data <= 0.0 if cutoff == 0.0 else W.data < cutoff
-        if drop.any():
+        if (drop := W.data <= 0.0).any():
             W.data[drop] = 0.0
     W.eliminate_zeros()
     if W.nnz == 0:
         return [], list(pred_rows), list(gt_rows)
     w_min = float(W.data.min())
     w_max = float(W.data.max())
-    # Note: scale W so escape = 1 when dynamic range allows, else clamp eps strictly below w_min / (n + m + 1).
-    scale = (n + m + 1) / w_min
-    if w_max * scale < 1e14:
+    is_int = w_min >= 1.0 and bool(_np.all(W.data == _np.floor(W.data)))
+    if not is_int and n * m <= 2 * 10**6:
+        return optimal_pairs(pred_rows, gt_rows, weights=W.toarray())
+    if is_int:
         escape = _sp.csr_matrix((_np.ones(n), (_np.arange(n), _np.arange(n))), shape=(n, n))
-        aug = _sp.hstack([W * scale, escape], format="csr")
+        aug = _sp.hstack([W * (n + m + 1), escape], format="csr")
     else:
-        eps = w_min / (n + m + 1)
+        eps = min(w_min / (n + m + 1), w_max * 1e-10 / max(n, 1))
         escape = _sp.csr_matrix((_np.full(n, eps), (_np.arange(n), _np.arange(n))), shape=(n, n))
         aug = _sp.hstack([W, escape], format="csr")
     rows, cols = csgraph.min_weight_full_bipartite_matching(aug, maximize=True)
 
     rows, cols = rows[cols < m], cols[cols < m]
     if len(rows):
-        vals = _np.asarray(W[rows, cols]).ravel()
-        kept = vals > 0.0 if min_weight <= 0.0 else vals >= min_weight
+        kept = _np.asarray(W[rows, cols]).ravel() > 0.0
         rows, cols = rows[kept], cols[kept]
     taken_p, taken_g = set(rows.tolist()), set(cols.tolist())
     pairs = [(pred_rows[int(i)], gt_rows[int(j)]) for i, j in zip(rows, cols, strict=True)]
@@ -75,24 +74,23 @@ def sparse_pairs(pred_rows, gt_rows, weights, min_weight=0.0):
     return pairs, up, ug
 
 
-def optimal_pairs(pred_rows, gt_rows, weight=None, weights=None, min_weight=0.0):
+def optimal_pairs(pred_rows, gt_rows, weight=None, weights=None):
     """The maximum-weight pairing of `pred_rows` to `gt_rows`: `(pairs, unmatched_pred, unmatched_gt)`.
 
-    `weight(p, g)` (or a precomputed `weights` matrix) gives each pair's weight. Only pairs with weight
-    strictly above 0 and at least `min_weight` are kept, since pairing two rows that share nothing would
-    turn two misses into one bad pair."""
+    `weight(p, g)` (or a precomputed `weights` matrix) gives each pair's weight. Only pairs worth more than 0
+    are kept, since pairing two rows that share nothing would turn two misses into one bad pair."""
     if not pred_rows or not gt_rows:
         return [], list(pred_rows), list(gt_rows)
     if weights is not None and _sp.issparse(weights):
-        return sparse_pairs(pred_rows, gt_rows, weights, min_weight=min_weight)
-    cutoff = max(0.0, float(min_weight))
+        return sparse_pairs(pred_rows, gt_rows, weights)
     transposed = len(pred_rows) > len(gt_rows)
     A, B = (gt_rows, pred_rows) if transposed else (pred_rows, gt_rows)
     if weights is not None:
-        mat = _np.asarray(weights.T if transposed else weights, dtype=float).copy()
+        arr = _np.asarray(weights, dtype=float)
+        mat = (arr.T if transposed else arr).copy()
         if not _np.all(_np.isfinite(mat)):
             raise ValueError("weight matrix contains NaN or Inf; filter or sanitize scores before matching")
-        mat[mat <= 0.0 if cutoff == 0.0 else mat < cutoff] = 0.0
+        mat[mat <= 0.0] = 0.0
     else:
         if weight is None:
             raise ValueError("optimal_pairs requires either `weight` or `weights`")
@@ -101,7 +99,7 @@ def optimal_pairs(pred_rows, gt_rows, weight=None, weights=None, min_weight=0.0)
             row = mat[ia]
             for jb, b in enumerate(B):
                 v = float(weight(a, b) if not transposed else weight(b, a))
-                row[jb] = v if (v > 0.0 and v >= cutoff) else 0.0
+                row[jb] = v if v > 0.0 else 0.0
     rows, cols = optimize.linear_sum_assignment(_np.negative(mat))
     pairs, used_p, used_g = [], set(), set()
     for ia, jb in zip(rows.tolist(), cols.tolist(), strict=True):
@@ -118,7 +116,7 @@ def optimal_pairs(pred_rows, gt_rows, weight=None, weights=None, min_weight=0.0)
     return pairs, up, ug
 
 
-def match_rows(pred_rows, gt_rows, weight=None, positives=None, weights=None, min_weight=0.0):
+def match_rows(pred_rows, gt_rows, weight=None, positives=None, weights=None):
     """The best pairing over every candidate pair: `(pairs, unmatched_pred, unmatched_gt, exact)`.
 
     Every predicted row is priced against every gold row, with no partition or pre-filter, since a
@@ -127,23 +125,22 @@ def match_rows(pred_rows, gt_rows, weight=None, positives=None, weights=None, mi
     if not pred_rows or not gt_rows:
         return [], list(pred_rows), list(gt_rows), True
     if weights is not None and _sp.issparse(weights):
-        p2, u2, g2 = sparse_pairs(pred_rows, gt_rows, weights, min_weight=min_weight)
+        p2, u2, g2 = sparse_pairs(pred_rows, gt_rows, weights)
         return p2, u2, g2, True
     if not _exact_ok(len(pred_rows), len(gt_rows), positives):
-        p2, u2, g2 = _greedy(pred_rows, gt_rows, weight, min_weight=min_weight)
+        p2, u2, g2 = _greedy(pred_rows, gt_rows, weight)
         return p2, u2, g2, False
-    p2, u2, g2 = optimal_pairs(pred_rows, gt_rows, weight, weights, min_weight=min_weight)
+    p2, u2, g2 = optimal_pairs(pred_rows, gt_rows, weight, weights)
     return p2, u2, g2, True
 
 
-def _greedy(pred_rows, gt_rows, weight, min_weight=0.0):
+def _greedy(pred_rows, gt_rows, weight):
     """The fallback for blocks too large to solve exactly: best pairs first."""
-    cutoff = max(0.0, float(min_weight))
     scored = []
     for i, p in enumerate(pred_rows):
         for j, g in enumerate(gt_rows):
             w = weight(p, g)
-            if w > 0.0 and w >= cutoff:
+            if w > 0.0:
                 scored.append((-w, i, j))
     scored.sort()
     up_used, ug_used, pairs = set(), set(), []

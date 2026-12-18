@@ -132,7 +132,6 @@ score(
   absent=values.states_nothing,  # values that get no address: null, "", [], {}
   matcher=matchers.exact,        # binary batch leaf predicate: Sequence[LeafPair] -> Sequence[bool | Decision]
   aligner=pairing.pair_exact,    # row pairer for unordered arrays (e.g. pairing.pair_pipeline(...))
-  drop_zero_match_rows=True,     # un-pair unordered rows that end up with zero matched leaves
 )
 ```
 
@@ -150,19 +149,19 @@ different `absent`s aren't comparable, since the number of addresses changes. `v
 
 For custom binary similarity functions and decoupled row alignment on dense tables:
 
-- `matchers`: compose binary leaf predicates with `exact`, `numeric`, `fuzzy`, `any_of`, `all_of`, `route`
-  (`by_schema_type`, `by_path`, `by_eval_config`), `dedup`, and `batched(..., max_workers=...)`;
-- `pairing.pair_pipeline(*stages, min_weight=0.0, peel_exact=True)`: chains sparse-weight stages
-  (`exact_weights`, `top_k_embed`, `top_k`, `union`, `add`, `column_sim`, `fuzzy_weights`, `cross_encoder`,
-  `leaf_weights`, `lock_confident`) after `O(N + M)` exact-row peeling and solves with sparse Hungarian;
+- `matchers`: compose binary leaf predicates with `exact`, `fuzzy`, `any_of`, `dedup`, and
+  `batched(..., max_workers=...)`;
+- `pairing.pair_pipeline(*stages, peel_exact=True)`: chains sparse-weight stages
+  (`exact_weights`, `top_k_embed`, `column_sim`, `add`) after `O(N + M)` exact-row peeling and solves with
+  exact Hungarian;
 - `prepare(...)` and `finish(plan, decisions, ...)`: two-phase split of `score` for dataset-wide batching,
   async leaf judging, or cost estimation outside the scorer; and
 - built-in `omni-bench-core` scorers beside `FieldMatching`:
-  - `FuzzyMatching(threshold=0.85, metric="ratio", align="fuzzy", text_only=True, same_digits=True, min_length=10, rtol=0.0)`
-    (install `omni-extract-bench[fuzzy]` for C++ `rapidfuzz`; falls back to stdlib `difflib` for `ratio`); and
-  - `LLMMatching(model="openai/gpt-6-luna", rubric=DEFAULT_RUBRIC, embed_model="openai/text-embedding-3-small", align="embed", judge=None)`
-    (uses `omni_bench_core.scorer.ask` with `LLMJudge` / `RowEmbedder` adapters, tracks USD and tokens, and
-    accepts any custom `rubric` string or `judge` adapter).
+  - `FuzzyMatching(threshold=0.85, metric="ratio", align="fuzzy", text_only=True, same_digits=True, min_length=10)`
+    (requires `omni-extract-bench[fuzzy]` for deterministic `rapidfuzz` scores); and
+  - `LLMMatching(model="openai/gpt-6-luna", rubric=DEFAULT_RUBRIC, embed_model="openai/text-embedding-3-small", align="embed", top_k=15, embed_threshold=0.55, leaf_batch_size=20, batch_workers=4, reasoning_effort="low", timeout=120.0, judge=None)`
+    (uses `omni_bench_core.scorer.ask` with `LLMJudge` / `RowEmbedder` adapters, tracks original-grading USD
+    and token counts across cache hits, and accepts any custom `rubric` string or `judge` adapter).
 
 [`METRIC_SPEC.md`](./METRIC_SPEC.md) is the full specification.
 

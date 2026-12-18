@@ -6,6 +6,8 @@ import collections
 from collections.abc import Callable, Iterable, Sequence
 from typing import Any, NamedTuple
 
+import numpy as np
+
 from . import matchers, pairing, values
 from .documents import (INDEX, KEY, Address, Leaves, _classify_extra, _document_arrays, _has_ref, _reading_order,
                         _schema_arrays, descriptions, flatten, format_node, node_key, prep_ground_truth,
@@ -81,8 +83,6 @@ class Plan(NamedTuple):
     ordered: frozenset[Address]
     inexact: tuple[int, ...]
     pred_missing: bool
-    schema_nodes: dict[Address, dict[str, Any]]
-    shared: tuple[Address, ...]
     pairs: tuple[matchers.LeafPair, ...]
 
 
@@ -130,9 +130,9 @@ def prepare(pred: Any, gold: Any, schema: Any,
     gold_leaves = flatten(gold, schema, skipped=found_open, absent=absent)
     pred_leaves, inexact = align(
         gold_leaves, flatten(pred, schema, skipped=found_open, absent=absent), ordered,
-        pairer=aligner, schema=schema_nodes)
+        pairer=aligner)
     skipped = tuple(sorted(set(found_open), key=_reading_order))
-    shared = tuple(sorted(set(gold_leaves) & set(pred_leaves), key=_reading_order))
+    shared = sorted(set(gold_leaves) & set(pred_leaves), key=_reading_order)
     pairs = tuple(
         matchers.LeafPair(
             a, pred_leaves[a], gold_leaves[a],
@@ -149,8 +149,6 @@ def prepare(pred: Any, gold: Any, schema: Any,
         ordered=ordered,
         inexact=tuple(inexact),
         pred_missing=pred_missing,
-        schema_nodes=schema_nodes,
-        shared=shared,
         pairs=pairs,
     )
 
@@ -158,8 +156,8 @@ def prepare(pred: Any, gold: Any, schema: Any,
 def _unpair_zero_match_rows(gold_leaves: Leaves, pred_leaves: Leaves, ordered: frozenset[Address],
                             by_addr: dict[Address, matchers.Decision]) -> tuple[Leaves, dict[Address, str]]:
     """Re-labels any paired unordered array element that earned zero matched leaves under `by_addr` to an
-    unpaired prediction-only label (`p...`), preserving METRIC_SPEC §3.3 under decoupled alignment. Also
-    returns a map of preserved judge notes for the un-paired gold and pred addresses."""
+    unpaired prediction-only label (`pu...`), preserving METRIC_SPEC §3.3 under decoupled alignment. Also
+    returns preserved judge notes for the un-paired gold and pred addresses."""
     gold_prefixes: set[Address] = set()
     for a in gold_leaves:
         for d, step in enumerate(a):
@@ -173,38 +171,24 @@ def _unpair_zero_match_rows(gold_leaves: Leaves, pred_leaves: Leaves, ordered: f
                 if step[0] == INDEX:
                     ok_prefixes.add(a[:d + 1])
 
-    paired_rows: set[Address] = set()
-    used_labels: dict[Address, set[str]] = collections.defaultdict(set)
-    for a in pred_leaves:
-        for d, step in enumerate(a):
-            if step[0] != INDEX:
-                continue
-            prefix = a[:d]
-            if isinstance(step[1], str):
-                used_labels[prefix].add(step[1])
-            elif node_key(prefix) not in ordered and a[:d + 1] in gold_prefixes:
-                paired_rows.add(a[:d + 1])
-
+    paired_rows = {
+        a[:d + 1]
+        for a in pred_leaves
+        for d, step in enumerate(a)
+        if step[0] == INDEX and isinstance(step[1], int)
+        and node_key(a[:d]) not in ordered and a[:d + 1] in gold_prefixes
+    }
     dead = sorted(paired_rows - ok_prefixes, key=len)
     if not dead:
         return pred_leaves, {}
 
     renames: dict[Address, Address] = {}
     for row_prefix in dead:
-        # Note: if an enclosing row is already un-paired, its children become invented_item automatically.
         if any(row_prefix[:d] in renames for d in range(1, len(row_prefix))):
             continue
         arr_prefix, idx = row_prefix[:-1], row_prefix[-1][1]
-        label = f"p{idx}"
-        n = 0
-        while label in used_labels[arr_prefix]:
-            label = f"pu{idx}_{n}"
-            n += 1
-        used_labels[arr_prefix].add(label)
-        renames[row_prefix] = arr_prefix + ((INDEX, label),)
+        renames[row_prefix] = arr_prefix + ((INDEX, f"pu{idx}"),)
 
-    if not renames:
-        return pred_leaves, {}
     out: Leaves = {}
     notes: dict[Address, str] = {}
     for a, v in pred_leaves.items():
@@ -221,21 +205,17 @@ def _unpair_zero_match_rows(gold_leaves: Leaves, pred_leaves: Leaves, ordered: f
     return out, notes
 
 
-def finish(plan: Plan, decisions: Sequence[bool | matchers.Decision], *,
-           verdicts: bool = False, drop_zero_match_rows: bool = True) -> dict:
+def finish(plan: Plan, decisions: Sequence[bool | np.bool_ | matchers.Decision], *,
+           verdicts: bool = False) -> dict:
     """Completes a `Plan` given one binary decision per pair in `plan.pairs`.
 
-    When `drop_zero_match_rows=True` (default), any unordered array element paired by a decoupled aligner
-    that ended up with zero matched leaves under `decisions` is un-paired (`unfound` + `invented_item`),
-    so the metric's "one matching value" bar (METRIC_SPEC §3.3) cannot be bypassed."""
+    Any unordered array element paired by a decoupled aligner that earned zero matched leaves under
+    `decisions` is un-paired (`unfound` + `invented_item`), preserving METRIC_SPEC §3.3."""
     decs = [matchers.decide(d) for d in decisions]
     if len(decs) != len(plan.pairs):
         raise ValueError(f"finish expected {len(plan.pairs)} decisions for plan.pairs, got {len(decs)}")
-    by_addr = dict(zip(plan.shared, decs, strict=True))
-    if drop_zero_match_rows:
-        pred_leaves, unpair_notes = _unpair_zero_match_rows(plan.gold_leaves, plan.pred_leaves, plan.ordered, by_addr)
-    else:
-        pred_leaves, unpair_notes = plan.pred_leaves, {}
+    by_addr = {p.address: d for p, d in zip(plan.pairs, decs, strict=True)}
+    pred_leaves, unpair_notes = _unpair_zero_match_rows(plan.gold_leaves, plan.pred_leaves, plan.ordered, by_addr)
     gold_leaves = plan.gold_leaves
     shared = set(gold_leaves) & set(pred_leaves)
     only_gold = set(gold_leaves) - shared
@@ -314,8 +294,7 @@ def score(pred: Any, gold: Any, schema: Any,
           absent: Callable[[Any], bool] = values.states_nothing,
           *,
           matcher: matchers.Matcher = matchers.exact,
-          aligner: pairing.Pairer = pair_exact,
-          drop_zero_match_rows: bool = True) -> dict:
+          aligner: pairing.Pairer = pair_exact) -> dict:
     """One prediction scored against one gold. The result holds, among others:
 
     - `accuracy`: from 0 to 1, the headline;
@@ -335,8 +314,7 @@ def score(pred: Any, gold: Any, schema: Any,
     exact canonical pairing, never silently calling `matcher` on `N * M` pairs). For dataset-wide batching
     or async leaf judging, call `prepare(...)` and `finish(...)` directly."""
     plan = prepare(pred, gold, schema, order_matters=order_matters, absent=absent, aligner=aligner)
-    return finish(plan, matchers.run(matcher, plan.pairs), verdicts=verdicts,
-                  drop_zero_match_rows=drop_zero_match_rows)
+    return finish(plan, matchers.run(matcher, plan.pairs), verdicts=verdicts)
 
 
 class Verdict(NamedTuple):

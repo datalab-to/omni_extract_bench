@@ -146,25 +146,33 @@ def scorers() -> dict[str, type]:
 
 
 def build_scorers(names: list[str], raw_options: str | None = None) -> list[Any]:
-    """Instantiates scorers by name with optional JSON options (bare for one scorer, or keyed by name)."""
+    """Instantiates scorers by name via `adapter.configure` (same rules as `oeb run` configs)."""
+    from omni_bench_core import adapter
+
     available = scorers()
     unknown = [n for n in names if n not in available]
     if unknown:
         raise ValueError(f"unknown scorer {', '.join(repr(n) for n in unknown)}; "
                          f"available: {', '.join(sorted(available))}")
     opts = read_object_or_json(raw_options, "--scorer-options") if raw_options else {}
-    keyed = bool(opts) and set(opts) <= set(available) and all(isinstance(v, dict) for v in opts.values())
-    if len(names) > 1 and opts and not keyed:
-        raise ValueError("--scorer-options with multiple scorers must be keyed by scorer name, "
-                         f"e.g. '{{\"{names[-1]}\": {{...}}}}'")
-    out = []
-    for name in names:
-        kw = opts.get(name, {}) if keyed else opts
-        try:
-            out.append(available[name](**kw))
-        except TypeError as exc:
-            raise ValueError(f"bad options for scorer {name!r}: {exc}") from None
-    return out
+    if len(names) == 1:
+        name = names[0]
+        if list(opts) == [name] and isinstance(opts[name], dict):
+            kw = opts[name]
+        else:
+            if others := [k for k in opts if k in available and k != name]:
+                raise ValueError(f"--scorer-options names {', '.join(others)}, but --scorer only asked for {name}")
+            kw = opts
+        return [adapter.configure(available[name], kw)]
+    if opts:
+        bad = [k for k in opts if k not in names]
+        if bad:
+            raise ValueError(f"--scorer-options with multiple scorers must be keyed by the chosen scorer names "
+                             f"({', '.join(names)}); unexpected keys: {', '.join(bad)}")
+        for k, v in opts.items():
+            if not isinstance(v, dict):
+                raise ValueError(f"--scorer-options[{k!r}] must be a JSON object, got {type(v).__name__}")
+    return [adapter.configure(available[n], opts.get(n, {})) for n in names]
 
 
 def cmd_init(args) -> int:
@@ -231,21 +239,12 @@ def cmd_grade(args) -> int:
 
 
 def cmd_score(args) -> int:
-    from .scorers import field_matching
-
     pred, gold, schema = (read_object(path, flag) for flag, path in (
         ("--pred", args.pred), ("--gold", args.gold), ("--schema", args.schema)))
     # Note: a bare --order-matters is every array, as the library's `order_matters=True`.
     order = True if args.order_matters == [] else tuple(args.order_matters or ())
     chosen = build_scorers([args.scorer], args.scorer_options)[0]
-    kw: dict[str, Any] = {}
-    if isinstance(chosen, (field_matching.FuzzyMatching, field_matching.LLMMatching)):
-        doc_cache: dict = {}
-        if isinstance(chosen, field_matching.LLMMatching):
-            kw = {"matcher": chosen.matcher(cache=doc_cache), "aligner": chosen.aligner(cache=doc_cache)}
-        else:
-            kw = {"matcher": chosen.matcher(), "aligner": chosen.aligner()}
-    result = field_matching.score(pred, gold, schema, order_matters=order, verdicts=args.details, **kw)
+    result = chosen.score_document(pred, gold, schema, order_matters=order, verdicts=args.details)
     if args.details:
         result["verdicts"] = [v._asdict() for v in result["verdicts"]]
     _print(result)
