@@ -153,55 +153,28 @@ def prepare(pred: Any, gold: Any, schema: Any,
     )
 
 
+def _index_prefixes(addrs: Iterable[Address]) -> set[Address]:
+    return {a[:d + 1] for a in addrs for d, step in enumerate(a) if step[0] == INDEX}
+
+
 def _unpair_zero_match_rows(gold_leaves: Leaves, pred_leaves: Leaves, ordered: frozenset[Address],
                             by_addr: dict[Address, matchers.Decision]) -> tuple[Leaves, dict[Address, str]]:
     """Re-labels any paired unordered array element that earned zero matched leaves under `by_addr` to an
-    unpaired prediction-only label (`pu...`), preserving METRIC_SPEC §3.3 under decoupled alignment. Also
-    returns preserved judge notes for the un-paired gold and pred addresses."""
-    gold_prefixes: set[Address] = set()
-    for a in gold_leaves:
-        for d, step in enumerate(a):
-            if step[0] == INDEX:
-                gold_prefixes.add(a[:d + 1])
-
-    ok_prefixes: set[Address] = set()
-    for a, dec in by_addr.items():
-        if dec.ok:
-            for d, step in enumerate(a):
-                if step[0] == INDEX:
-                    ok_prefixes.add(a[:d + 1])
-
-    paired_rows = {
-        a[:d + 1]
-        for a in pred_leaves
-        for d, step in enumerate(a)
-        if step[0] == INDEX and isinstance(step[1], int)
-        and node_key(a[:d]) not in ordered and a[:d + 1] in gold_prefixes
-    }
-    dead = sorted(paired_rows - ok_prefixes, key=len)
+    unpaired prediction-only label (`pu...`), preserving METRIC_SPEC §3.3 under decoupled alignment."""
+    # Note: `align` relabels every unpaired pred row in a shared unordered array to `p{i}`, so any pred
+    # address still carrying a gold row's integer index prefix was paired with that gold row.
+    dead = {p for p in _index_prefixes(gold_leaves) - _index_prefixes(a for a, d in by_addr.items() if d.ok)
+            if node_key(p[:-1]) not in ordered}
     if not dead:
         return pred_leaves, {}
-
-    renames: dict[Address, Address] = {}
-    for row_prefix in dead:
-        if any(row_prefix[:d] in renames for d in range(1, len(row_prefix))):
-            continue
-        arr_prefix, idx = row_prefix[:-1], row_prefix[-1][1]
-        renames[row_prefix] = arr_prefix + ((INDEX, f"pu{idx}"),)
-
     out: Leaves = {}
     notes: dict[Address, str] = {}
     for a, v in pred_leaves.items():
-        moved = a
-        for d in range(1, len(a) + 1):
-            if (new_prefix := renames.get(a[:d])) is not None:
-                moved = new_prefix + a[d:]
-                break
+        d = next((i for i, step in enumerate(a) if step[0] == INDEX and a[:i + 1] in dead), None)
+        moved = a if d is None else (*a[:d], (INDEX, f"pu{a[d][1]}"), *a[d + 1:])
         out[moved] = v
-        if moved != a and (dec := by_addr.get(a)) is not None and dec.note:
-            note = f"unpaired: {dec.note}"
-            notes[a] = note
-            notes[moved] = note
+        if d is not None and (dec := by_addr.get(a)) is not None and dec.note:
+            notes[a] = notes[moved] = f"unpaired: {dec.note}"
     return out, notes
 
 
