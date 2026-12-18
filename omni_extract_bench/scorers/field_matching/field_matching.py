@@ -220,16 +220,23 @@ unit, precision, rounding, or inclusion/exclusion rule, enforce it strictly.
 `match: false`. Never return `match: true` if your own reason notes that a meaningful detail was omitted or added.
    - A field described as a "summary" may shorten wording, but must never drop a factual constraint (such as \
 a timeframe, scope, dosage, or condition).
-   - For multi-step answers (such as derivations or marking schemes): require every step when `description` \
-asks for detailed, step-wise, or verbatim output; otherwise match when the key claims, steps, and final \
-results agree.
+   - Restating or clarifying the same point in prose is `match: true`, while adding new substantive facts, \
+claims, or scope that `gold` did not state is `match: false` (especially on short atomic fields such as \
+status, outcome, label, or name).
+   - For answer/value fields whose `description` does not ask for working or derivation, match when the final \
+answer is identical even if one side also includes intermediate calculation.
+   - For multi-step fields whose `description` asks for detailed, step-wise, or verbatim criteria, require \
+every substantive step and result/mark allocation to be present, while allowing paraphrased wording or \
+equivalent notation.
 
 Worked examples:
 - gold="Lethbridge, Alberta", pred="Lethbridge, AB" -> match=true ("standard province abbreviation")
 - gold="Monday, January 12, 2026", pred="2026-01-12" -> match=true ("same calendar date")
 - gold="Đã thanh toán", pred="Paid", description="" -> match=true ("accurate translation, no language rule")
 - gold="Đã thanh toán", pred="Paid", description="Keep original Vietnamese text" -> match=false ("violates description language rule")
+- gold="The sum is 2(cos^4(pi/8) + sin^4(pi/8)) = 3/2.", pred="The sum is 3/2.", description="Correct answer" -> match=true ("same final answer; working not required")
 - gold="GRADE XI MATHEMATICS", pred="MATHEMATICS" -> match=false ("drops Grade XI qualifier")
+- gold="Upheld", pred="Grievance upheld; dismissal vacated as void ab initio", description="Outcome" -> match=false ("adds substantive claims to atomic field")
 - gold="US-2015/0374545-A1", pred="US-2015/0374645-A1" -> match=false ("different patent identifier")
 
 Keep `reason` concise (3 to 10 words). Return JSON matching the schema with one verdict per input `id`."""
