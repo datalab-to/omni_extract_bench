@@ -95,8 +95,15 @@ def _f_number(s: str) -> str:
         return s
     if _ZERO_PADDED.match(num):
         return s
-    f = float(num)
-    return _Final(str(int(f)) if f == int(f) else str(f))
+    neg = num.startswith("-")
+    unsigned = num.lstrip("+-")
+    whole, _, frac = unsigned.partition(".")
+    whole = whole.lstrip("0") or "0"
+    frac = frac.rstrip("0")
+    if whole == "0" and not frac:
+        return _Final("0")
+    sign = "-" if neg else ""
+    return _Final(f"{sign}{whole}.{frac}" if frac else f"{sign}{whole}")
 
 
 def _f_dash(s: str) -> str:
@@ -195,9 +202,12 @@ def _canon_key_unguarded(v, trace=None):
         q = recognise._round_fraction(d)
         if trace is not None:
             trace["route"] = "number"
-        if q == q.to_integral_value():
-            return _canon(int(q), trace and trace["changes"])
-        return _canon(f"{q.normalize():f}", trace and trace["changes"])
+        s = f"{q:f}"
+        if "." in s:
+            s = s.rstrip("0").rstrip(".")
+        if s == "-0":
+            s = "0"
+        return _canon(s, trace and trace["changes"])
     d = recognise._asdate(v)
     if d:
         if trace is not None:

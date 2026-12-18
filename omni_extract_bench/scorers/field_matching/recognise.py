@@ -110,8 +110,10 @@ def _sign_normalize(s: str):
 
 
 def _numeric_text(v):
-    """The signed numeric text of `v`, or None. Only text with a '.' counts, so an ID like 8303911426 is
-    never parsed as a number and can't fuzzy-match a neighbour."""
+    """The signed numeric text of `v`, or None. Only text with a '.' (or a float) counts, so an ID like
+    8303911426 is never parsed as a number and can't fuzzy-match a neighbour."""
+    if isinstance(v, float):
+        return str(v)
     body, sign = _sign_normalize(str(v))
     body = body.replace(",", "").replace("$", "").replace("%", "").replace(" ", "")
     if "." not in body:
