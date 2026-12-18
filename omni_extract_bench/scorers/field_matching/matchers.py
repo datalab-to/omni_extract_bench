@@ -215,30 +215,23 @@ def _default_cache_key(p: LeafPair) -> Hashable:
     return (documents.node_key(p.address), _freeze(p.pred), _freeze(p.gold))
 
 
-def dedup(matcher: Matcher, *, cache: dict[Hashable, Decision] | None = None,
-          key: Callable[[LeafPair], Hashable] | None = None) -> Matcher:
-    """Deduplicates identical pairs before calling `matcher`.
-
-    Pass a shared `cache` dict to reuse decisions across calls (for example between candidate-edge scoring
-    in `align='embed_leaf'` and final leaf scoring); with `cache=None`, deduplicates within one call."""
+def dedup(matcher: Matcher, *, key: Callable[[LeafPair], Hashable] | None = None) -> Matcher:
+    """Deduplicates identical pairs within one batch call before calling `matcher`."""
     key_fn = key or _default_cache_key
 
     def _match(pairs: Sequence[LeafPair]) -> list[Decision]:
         if not pairs:
             return []
-        store = cache if cache is not None else {}
         keys = [key_fn(p) for p in pairs]
         miss_keys: list[Hashable] = []
         miss_pairs: list[LeafPair] = []
         seen: set[Hashable] = set()
         for k, p in zip(keys, pairs, strict=True):
-            if k not in store and k not in seen:
+            if k not in seen:
                 seen.add(k)
                 miss_keys.append(k)
                 miss_pairs.append(p)
-        if miss_pairs:
-            for k, dec in zip(miss_keys, run(matcher, miss_pairs), strict=True):
-                store[k] = dec
+        store = dict(zip(miss_keys, run(matcher, miss_pairs), strict=True))
         return [store[k] for k in keys]
 
     return _match
