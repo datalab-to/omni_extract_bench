@@ -261,11 +261,20 @@ Each is enforced by `tests/test_metric_properties.py` unless noted.
 
 P1 identity and P12 omission follow from P16; P4 is P16 restated.
 
-## 10. Deliberate non-goals
+## 10. Deliberate non-goals (default `field_matching`)
 
-No partial credit for strings, no per-field or per-vendor modes, no model in the comparison
-loop, no confidence weighting. Each would make two runs of the same scorer on the same data
-answer differently, or would require reading the field to decide how to compare it (§5.2).
+Default `field_matching` (`score(pred, gold, schema)` with no `matcher` or `aligner` overrides) has no
+partial credit for strings, no per-field or per-vendor modes, no model in the comparison loop, and no
+confidence weighting. Each would make two runs of the reference scorer on the same data answer differently,
+or would require reading the field to decide how to compare it (§5.2).
+
+Opt-in binary similarity modes (`score(..., matcher=..., aligner=...)`, `FuzzyMatching`, and `LLMMatching`)
+sit beside the reference scorer and write to their own `<scorer>-<hash>/` folders so scores under different
+similarity rules are never mixed with default `field_matching`. Leaf decisions remain strictly binary (no
+partial credit), `drop_zero_match_rows=True` keeps §3.3's "one matching value" bar under decoupled alignment,
+and `matching_exact` reports `false` whenever an aligner prunes candidate edges (such as top-K vector search)
+or falls back to greedy. P8 (optimality) and P14 (pairing/scoring agreement) apply strictly to default exact
+matching and to coupled aligners without candidate pruning.
 
 ## 11. Reading a score
 

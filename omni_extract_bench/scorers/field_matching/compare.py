@@ -8,8 +8,8 @@ from typing import Any, NamedTuple
 
 from . import matchers, pairing, values
 from .documents import (INDEX, KEY, Address, Leaves, _classify_extra, _document_arrays, _has_ref, _reading_order,
-                        _schema_arrays, flatten, format_node, node_key, prep_ground_truth, prep_prediction,
-                        resolve_refs, schema_map, show)
+                        _schema_arrays, descriptions, flatten, format_node, node_key, prep_ground_truth,
+                        prep_prediction, resolve_refs, schema_map, show)
 from .pairing import align, pair_exact
 
 
@@ -134,7 +134,11 @@ def prepare(pred: Any, gold: Any, schema: Any,
     skipped = tuple(sorted(set(found_open), key=_reading_order))
     shared = tuple(sorted(set(gold_leaves) & set(pred_leaves), key=_reading_order))
     pairs = tuple(
-        matchers.LeafPair(a, pred_leaves[a], gold_leaves[a], schema_nodes.get(node_key(a), matchers.EMPTY_SCHEMA))
+        matchers.LeafPair(
+            a, pred_leaves[a], gold_leaves[a],
+            schema_nodes.get(node_key(a), matchers.EMPTY_SCHEMA),
+            descriptions(a, schema_nodes),
+        )
         for a in shared
     )
     return Plan(

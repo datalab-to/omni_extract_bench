@@ -33,12 +33,13 @@ _NUM_RUN = re.compile(r"\d+(?:\.\d+)?")
 
 
 class LeafPair(NamedTuple):
-    """One aligned pair of scalar values, with the address and schema node where they sit."""
+    """One aligned pair of scalar values, with the address, schema node, and ancestor descriptions where they sit."""
 
     address: Address
     pred: Any
     gold: Any
     schema: Mapping[str, Any] = EMPTY_SCHEMA
+    context: tuple[str, ...] = ()
 
     @property
     def description(self) -> str:
@@ -390,6 +391,7 @@ def _default_cache_key(p: LeafPair) -> Hashable:
     return (
         documents.node_key(p.address),
         p.description,
+        p.context,
         _freeze(p.schema.get("evaluation_config")),
         _freeze(p.pred),
         _freeze(p.gold),

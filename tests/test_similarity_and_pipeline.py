@@ -813,7 +813,10 @@ def test_llm_matching_verdict_parser_and_mocked_end_to_end(monkeypatch):
                 for idx, txt in enumerate(input):
                     vec = [1.0, 0.0] if ("IBM" in txt or "International" in txt) else [0.0, 1.0]
                     data.append(SimpleNamespace(index=idx, embedding=vec))
-                usage = SimpleNamespace(prompt_tokens=20, completion_tokens=0, cost=0.0001)
+                usage = SimpleNamespace(
+                    prompt_tokens=20, completion_tokens=0, cost=0.0,
+                    model_extra={"is_byok": True, "cost_details": {"upstream_inference_cost": 0.0001}},
+                )
                 return SimpleNamespace(data=data, usage=usage)
 
         class chat:
@@ -829,7 +832,10 @@ def test_llm_matching_verdict_parser_and_mocked_end_to_end(monkeypatch):
                             "Alphabet" in str(it["pred"]) and "Alphabet" in str(it["gold"])
                         )
                         verdicts.append({"id": it["id"], "match": ok, "reason": "same" if ok else "diff"})
-                    usage = SimpleNamespace(prompt_tokens=150, completion_tokens=40, cost=0.00025)
+                    usage = SimpleNamespace(
+                        prompt_tokens=150, completion_tokens=40, cost=0.0,
+                        model_extra={"is_byok": True, "cost_details": {"upstream_inference_cost": 0.00025}},
+                    )
                     return SimpleNamespace(
                         choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps({"verdicts": verdicts})))],
                         usage=usage,
@@ -839,10 +845,14 @@ def test_llm_matching_verdict_parser_and_mocked_end_to_end(monkeypatch):
     monkeypatch.setattr(fm_mod, "_openai_client", lambda base_url, timeout: FakeClient())
     fm_mod._EMBED_CACHE.clear()
 
-    schema = {"type": "object", "properties": {"holdings": {"type": "array", "items": {"type": "object", "properties": {
-        "currency": {"type": "string"},
-        "issuer": {"type": "string", "description": "Legal company name"},
-    }}}}}
+    schema = {"type": "object", "properties": {"holdings": {
+        "type": "array",
+        "description": "Schedule of investments",
+        "items": {"type": "object", "properties": {
+            "currency": {"type": "string"},
+            "issuer": {"type": "string", "description": "Legal company name"},
+        }},
+    }}}
     gold = {"holdings": [
         {"currency": "USD", "issuer": "Exact Co"},
         {"currency": "USD", "issuer": "International Business Machines"},
@@ -864,6 +874,7 @@ def test_llm_matching_verdict_parser_and_mocked_end_to_end(monkeypatch):
     assert got.result["judge_tokens_in"] == 150
     assert got.result["judge_tokens_out"] == 40
     assert got.result["embed_calls"] == 1
+    assert got.result["embed_tokens_in"] == 20
     assert got.result["embed_usd"] == pytest.approx(0.0001)
     # Failure result keys match scored result keys (omni-bench-core invariant) and summarize totals costs.
     fail = lm.score_failure(Gold(gold, schema))
@@ -871,14 +882,15 @@ def test_llm_matching_verdict_parser_and_mocked_end_to_end(monkeypatch):
     summ = lm.summarize([{"row": {"suite": "s"}, **got.result}, {"row": {"suite": "s"}, **fail.result}])
     assert summ["judge_usd"] == pytest.approx(0.00025)
     assert summ["embed_usd"] == pytest.approx(0.0001)
+    assert summ["embed_tokens_in"] == 20
     assert summ["judge_calls"] == 1
     # Exact Co was peeled before embedding (only 2 pred + 2 gold non-identical rows embedded).
     assert sum(len(b) for b in embed_batches) == 4
-    # Custom rubric was passed as the system prompt, and only the 2 non-exact issuers hit the judge.
+    # Custom rubric was passed as the system prompt, and ancestor > leaf descriptions reached the judge.
     assert judge_payloads[0][0] == custom_rubric
     sent_items = [it for _, batch in judge_payloads for it in batch]
     assert len(sent_items) == 2
-    assert all(it["description"] == "Legal company name" for it in sent_items)
+    assert all(it["description"] == "Schedule of investments > Legal company name" for it in sent_items)
 
     # 3. Missing key fails loudly with PermissionError before any call
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)

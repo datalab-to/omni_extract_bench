@@ -4,7 +4,7 @@ flattened into addresses, one per value, by key path.
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Hashable, Iterable
+from collections.abc import Callable, Hashable, Iterable, Mapping
 from typing import Any, Literal
 
 from . import values
@@ -298,7 +298,7 @@ def schema_map(schema: Any, prefix: Address = (),
     return out
 
 
-def descriptions(address: Address, smap: dict[Address, dict]) -> tuple[str, ...]:
+def descriptions(address: Address, smap: Mapping[Address, dict]) -> tuple[str, ...]:
     """Every distinct schema description from the outermost ancestor down to `address`."""
     nk = node_key(address)
     seen: list[str] = []

@@ -270,6 +270,11 @@ unit, precision, rounding, or inclusion/exclusion rule, enforce it strictly.
 4. Dropped or added qualifiers/scope -> `match: false`:
    - Omitting or adding a meaningful qualifier, dosage, grade level, constraint, or review note is ALWAYS \
 `match: false`. Never return `match: true` if your own reason notes that a meaningful detail was omitted or added.
+   - A field described as a "summary" may shorten wording, but must never drop a factual constraint (such as \
+a timeframe, scope, dosage, or condition).
+   - For multi-step answers (such as derivations or marking schemes): require every step when `description` \
+asks for detailed, step-wise, or verbatim output; otherwise match when the key claims, steps, and final \
+results agree.
 
 Worked examples:
 - gold="Lethbridge, Alberta", pred="Lethbridge, AB" -> match=true ("standard province abbreviation")
@@ -345,11 +350,23 @@ def _usage_cost(resp: Any, base_url: str) -> adapter.Cost:
         return adapter.Cost()
     t_in = getattr(usage, "prompt_tokens", None)
     t_out = getattr(usage, "completion_tokens", None)
+    extra_map = getattr(usage, "model_extra", None) or {}
     raw_cost = getattr(usage, "cost", None)
-    if raw_cost is None and hasattr(usage, "model_extra") and isinstance(usage.model_extra, dict):
-        raw_cost = usage.model_extra.get("cost")
-    extra = {k: int(v) for k, v in (("tokens_in", t_in), ("tokens_out", t_out)) if isinstance(v, int)}
+    if raw_cost is None and isinstance(extra_map, dict):
+        raw_cost = extra_map.get("cost")
+    details = getattr(usage, "cost_details", None)
+    if details is None and isinstance(extra_map, dict):
+        details = extra_map.get("cost_details")
+    upstream = (details.get("upstream_inference_cost") if isinstance(details, dict)
+                else getattr(details, "upstream_inference_cost", None))
+    is_byok = getattr(usage, "is_byok", None)
+    if is_byok is None and isinstance(extra_map, dict):
+        is_byok = extra_map.get("is_byok")
     source = "openrouter" if "openrouter.ai" in base_url else "provider"
+    if isinstance(upstream, (int, float)) and not isinstance(upstream, bool) and (is_byok or not raw_cost):
+        raw_cost = upstream
+        source = "openrouter_byok"
+    extra = {k: int(v) for k, v in (("tokens_in", t_in), ("tokens_out", t_out)) if isinstance(v, int)}
     return adapter.Cost.reported(raw_cost, source, **extra)
 
 
@@ -476,37 +493,46 @@ class RowEmbedder(adapter.Adapter[Sequence[str]]):
 class _CostLedger:
     """Thread-safe accumulator of judge and embedder call counts, tokens, and billed USD for one document."""
 
-    __slots__ = ("_lock", "judge_usd", "judge_tokens_in", "judge_tokens_out", "judge_calls",
-                 "embed_usd", "embed_calls")
+    __slots__ = ("_lock", "judge_usd", "judge_usd_known", "judge_tokens_in", "judge_tokens_out", "judge_calls",
+                 "embed_usd", "embed_usd_known", "embed_tokens_in", "embed_calls")
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self.judge_usd = 0.0
+        self.judge_usd_known = False
         self.judge_tokens_in = 0
         self.judge_tokens_out = 0
         self.judge_calls = 0
         self.embed_usd = 0.0
+        self.embed_usd_known = False
+        self.embed_tokens_in = 0
         self.embed_calls = 0
 
     def record_judge(self, cost: dict[str, Any]) -> None:
         with self._lock:
             self.judge_calls += 1
-            if isinstance(u := cost.get("usd"), (int, float)): self.judge_usd += float(u)
+            if isinstance(u := cost.get("usd"), (int, float)):
+                self.judge_usd += float(u)
+                self.judge_usd_known = True
             if isinstance(ti := cost.get("tokens_in"), int): self.judge_tokens_in += ti
             if isinstance(to := cost.get("tokens_out"), int): self.judge_tokens_out += to
 
     def record_embed(self, cost: dict[str, Any]) -> None:
         with self._lock:
             self.embed_calls += 1
-            if isinstance(u := cost.get("usd"), (int, float)): self.embed_usd += float(u)
+            if isinstance(u := cost.get("usd"), (int, float)):
+                self.embed_usd += float(u)
+                self.embed_usd_known = True
+            if isinstance(ti := cost.get("tokens_in"), int): self.embed_tokens_in += ti
 
     def as_dict(self) -> dict[str, Any]:
         return {
-            "judge_usd": round(self.judge_usd, 6),
+            "judge_usd": round(self.judge_usd, 6) if (self.judge_usd_known or not self.judge_calls) else None,
             "judge_tokens_in": self.judge_tokens_in,
             "judge_tokens_out": self.judge_tokens_out,
             "judge_calls": self.judge_calls,
-            "embed_usd": round(self.embed_usd, 6),
+            "embed_usd": round(self.embed_usd, 6) if (self.embed_usd_known or not self.embed_calls) else None,
+            "embed_tokens_in": self.embed_tokens_in,
             "embed_calls": self.embed_calls,
         }
 
@@ -528,8 +554,9 @@ def _ask_judge(judge_adapter: adapter.Adapter, timeout: float,
                 "gold": p.gold,
                 "pred": p.pred,
             }
-            if p.description:
-                entry["description"] = p.description
+            desc = " > ".join(p.context) if p.context else p.description
+            if desc:
+                entry["description"] = desc
             items.append(entry)
         rec = scorer.ask(judge_adapter, items, timeout=timeout)
         if ledger is not None:
@@ -696,13 +723,19 @@ class LLMMatching(FieldMatching):
 
     def summarize(self, lines: Sequence[scorer.Line]) -> scorer.Summary:
         base = super().summarize(lines)
+        def sum_usd(key: str, calls_key: str) -> float | None:
+            if not any(int(x.get(calls_key) or 0) for x in lines):
+                return 0.0
+            vals = [float(x[key]) for x in lines if isinstance(x.get(key), (int, float))]
+            return round(sum(vals), 6) if vals else None
         return {
             **base,
-            "judge_usd": round(sum(float(x.get("judge_usd") or 0.0) for x in lines), 6),
+            "judge_usd": sum_usd("judge_usd", "judge_calls"),
             "judge_tokens_in": sum(int(x.get("judge_tokens_in") or 0) for x in lines),
             "judge_tokens_out": sum(int(x.get("judge_tokens_out") or 0) for x in lines),
             "judge_calls": sum(int(x.get("judge_calls") or 0) for x in lines),
-            "embed_usd": round(sum(float(x.get("embed_usd") or 0.0) for x in lines), 6),
+            "embed_usd": sum_usd("embed_usd", "embed_calls"),
+            "embed_tokens_in": sum(int(x.get("embed_tokens_in") or 0) for x in lines),
             "embed_calls": sum(int(x.get("embed_calls") or 0) for x in lines),
         }
 

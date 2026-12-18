@@ -51,7 +51,8 @@ negative. Accuracy is the matched addresses over the addresses either document u
 
 ```bash
 uv pip install omni-extract-bench                 # the scorer, and grading a dataset folder on disk
-uv pip install 'omni-extract-bench[harness]'      # + the adapters, to get predictions
+uv pip install 'omni-extract-bench[fuzzy]'        # + rapidfuzz, for fast fuzzy matching
+uv pip install 'omni-extract-bench[harness]'      # + the adapters (and openai for llm_matching)
 uv pip install 'omni-extract-bench[benchmark]'    # + huggingface_hub, to download our dataset
 ```
 
@@ -141,6 +142,7 @@ oeb resume runs/<run> --retry-failed --set timeout=3600       # increase timeout
 ```bash
 oeb grade runs/datalab-20261021-160012-3f9a        # a run knows its own dataset
 oeb grade mine/ --dataset my-dataset/              # your predictions on your own dataset
+oeb grade runs/<run> --scorer fuzzy_matching       # opt-in binary fuzzy scorer (also: llm_matching)
 ```
 
 Grading is fast on most documents, but field matching on a very large one takes long. On our dataset, `long__real_ofac_ssi_full` alone takes about 2 minutes, and all 620 documents take about 7 to 8 minutes of CPU, spread over up to 8 processes. Each document's score is kept in the run folder, so grading again only scores the documents whose prediction or gold changed.
@@ -257,7 +259,7 @@ To see where a prediction went wrong, ask for the verdicts: one per address, wit
 result = score(prediction, ground_truth, schema, verdicts=True)
 print(result["verdicts"][0])
 # Verdict(address=(('k', 'currency'),), gold_raw=None, pred_raw='USD', gold_canon=None,
-#         pred_canon='usd', result='invented_field')
+#         pred_canon='usd', result='invented_field', note=None)
 ```
 
 From the command line, `--details` adds them:
@@ -277,7 +279,8 @@ oeb score --pred data/pred.json --gold data/gold.json --schema data/schema.json 
       "pred_raw": "USD",
       "gold_canon": null,
       "pred_canon": "usd",
-      "result": "invented_field"
+      "result": "invented_field",
+      "note": null
     },
     ...
 ```

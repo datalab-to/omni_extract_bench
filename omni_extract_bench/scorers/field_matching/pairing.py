@@ -19,7 +19,7 @@ import scipy.sparse as sp
 from . import matchers
 from . import matching as OM
 from . import values
-from .documents import INDEX, KEY, Address, Leaves, _find_arrays, node_key
+from .documents import INDEX, KEY, Address, Leaves, _find_arrays, descriptions, node_key
 from .documents import flatten, show  # noqa: F401 -- the examples in the docstrings use them
 
 
@@ -895,7 +895,11 @@ class _LeafWeights:
                 if a not in big:
                     continue
                 full = ctx.prefix + ((INDEX, row_id),) + a
-                leaf_pairs.append(matchers.LeafPair(full, pr[a], gr[a], ctx.schema.get(node_key(full), matchers.EMPTY_SCHEMA)))
+                leaf_pairs.append(matchers.LeafPair(
+                    full, pr[a], gr[a],
+                    ctx.schema.get(node_key(full), matchers.EMPTY_SCHEMA),
+                    descriptions(full, ctx.schema),
+                ))
                 edge_pos.append(k)
         if self.max_pairs is not None and len(leaf_pairs) > self.max_pairs:
             raise ValueError(
