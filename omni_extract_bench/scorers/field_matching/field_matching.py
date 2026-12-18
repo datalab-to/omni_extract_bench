@@ -13,14 +13,12 @@ import dataclasses
 import functools
 import json
 import os
-import random
 import threading
-import time
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any, ClassVar, NamedTuple
 
-from omni_bench_core import errors, scorer
+from omni_bench_core import adapter, errors, scorer
 
 from ... import data
 from . import compare, documents, matchers, pairing
@@ -250,20 +248,38 @@ DEFAULT_LLM_BASE_URL = "https://openrouter.ai/api/v1"
 DEFAULT_LLM_MODEL = "openai/gpt-6-luna"
 DEFAULT_EMBED_MODEL = "openai/text-embedding-3-small"
 
-_JUDGE_SYSTEM_PROMPT = """\
+DEFAULT_RUBRIC = """\
 You are grading a document extraction system. For each item, decide whether `pred` conveys the exact same \
-factual answer as `gold` for the given `field` (and optional `description`).
+factual answer as `gold` for the given `field` and optional `description`.
 
-Rules:
-- Return `match: true` when `pred` and `gold` state the same fact, differing only in formatting, \
-punctuation, whitespace, capitalisation, benign OCR noise, standard abbreviations/expansions (e.g. \
-"IBM" vs "International Business Machines", "Corp." vs "Corporation"), or equivalent wording/units.
-- Return `match: false` when a number, date, time, identifier/code (VIN, patent, invoice, tax ID), \
-entity, sign, or important qualifier/scope differs or is dropped, or when `pred` is wrong or hallucinated.
-- Use `description` when present to judge what the field asks for.
-- Keep `reason` very short (3 to 10 words).
+Rules (in priority order):
+1. Field description is the source of truth: read `description` first. If it specifies a language, format, \
+unit, precision, rounding, or inclusion/exclusion rule, enforce it strictly.
+2. Same factual content -> `match: true`:
+   - Cosmetic differences: formatting, punctuation, whitespace, capitalisation, LaTeX notation \
+(`\\tanh^{-1} \\frac{1}{2}` == `\\tanh^{-1}\\left(\\frac12\\right)`), or equivalent dates/times \
+(`Monday, January 12, 2026` == `2026-01-12`, `15/11/50` == `15/11/1950`).
+   - Standard abbreviations, expansions, or unit spellings (`Lethbridge, AB` == `Lethbridge, Alberta`; \
+`IBM` == `International Business Machines`).
+   - Benign 1-character OCR noise in long prose that does not alter meaning, a proper name, a number, or a code.
+   - An accurate translation of `gold` into another language, ONLY when `description` does not specify a language.
+3. Different factual content -> `match: false`:
+   - Any different number, sign, unit, date, time, entity, or name initial.
+   - Any difference in an identifier or code (VIN, patent number, GSTIN, invoice/account/part number).
+   - Garbled OCR that corrupts words or tokens (`GOA PIST` != `GOA PIKT`).
+4. Dropped or added qualifiers/scope -> `match: false`:
+   - Omitting or adding a meaningful qualifier, dosage, grade level, constraint, or review note is ALWAYS \
+`match: false`. Never return `match: true` if your own reason notes that a meaningful detail was omitted or added.
 
-Return JSON matching the schema with one verdict per input `id`."""
+Worked examples:
+- gold="Lethbridge, Alberta", pred="Lethbridge, AB" -> match=true ("standard province abbreviation")
+- gold="Monday, January 12, 2026", pred="2026-01-12" -> match=true ("same calendar date")
+- gold="Đã thanh toán", pred="Paid", description="" -> match=true ("accurate translation, no language rule")
+- gold="Đã thanh toán", pred="Paid", description="Keep original Vietnamese text" -> match=false ("violates description language rule")
+- gold="GRADE XI MATHEMATICS", pred="MATHEMATICS" -> match=false ("drops Grade XI qualifier")
+- gold="US-2015/0374545-A1", pred="US-2015/0374645-A1" -> match=false ("different patent identifier")
+
+Keep `reason` concise (3 to 10 words). Return JSON matching the schema with one verdict per input `id`."""
 
 _JUDGE_RESPONSE_SCHEMA = {
     "type": "object",
@@ -323,21 +339,31 @@ def _openai_client(base_url: str, timeout: float):
     return client
 
 
-def _is_auth_error(exc: Exception) -> bool:
-    status = getattr(exc, "status_code", None)
-    return status in (401, 402, 403)
+def _usage_cost(resp: Any, base_url: str) -> adapter.Cost:
+    usage = getattr(resp, "usage", None)
+    if usage is None:
+        return adapter.Cost()
+    t_in = getattr(usage, "prompt_tokens", None)
+    t_out = getattr(usage, "completion_tokens", None)
+    raw_cost = getattr(usage, "cost", None)
+    if raw_cost is None and hasattr(usage, "model_extra") and isinstance(usage.model_extra, dict):
+        raw_cost = usage.model_extra.get("cost")
+    extra = {k: int(v) for k, v in (("tokens_in", t_in), ("tokens_out", t_out)) if isinstance(v, int)}
+    source = "openrouter" if "openrouter.ai" in base_url else "provider"
+    return adapter.Cost.reported(raw_cost, source, **extra)
 
 
-def _is_transient_error(exc: Exception) -> bool:
-    status = getattr(exc, "status_code", None)
-    if status in (408, 409, 429) or (isinstance(status, int) and status >= 500):
-        return True
-    name = type(exc).__name__
-    return name in ("APITimeoutError", "APIConnectionError", "RateLimitError", "InternalServerError", "TimeoutError")
+def _strip_code_fence(text: str) -> str:
+    s = text.strip()
+    if s.startswith("```"):
+        lines = s.splitlines()
+        if len(lines) >= 2 and lines[-1].strip() == "```":
+            return "\n".join(lines[1:-1]).strip()
+    return s
 
 
 def _parse_verdicts_json(text: str, count: int) -> list[matchers.Decision]:
-    data_obj = json.loads(text)
+    data_obj = json.loads(_strip_code_fence(text))
     if not isinstance(data_obj, dict) or not isinstance(data_obj.get("verdicts"), list):
         raise ValueError("LLM judge response missing 'verdicts' list")
     by_id: dict[int, matchers.Decision] = {}
@@ -358,15 +384,140 @@ def _parse_verdicts_json(text: str, count: int) -> list[matchers.Decision]:
     return [by_id[i] for i in range(count)]
 
 
+def _raise_system_failed(exc: Exception) -> None:
+    status = getattr(exc, "status_code", None)
+    body = getattr(exc, "body", None)
+    body_str = body if isinstance(body, str) else (json.dumps(body) if body is not None else None)
+    if status is None and type(exc).__name__ in ("APITimeoutError", "TimeoutError"):
+        raise errors.SystemFailed(str(exc), status=408) from exc
+    if status is None and type(exc).__name__ == "APIConnectionError":
+        raise errors.SystemFailed(str(exc), status=503) from exc
+    raise errors.SystemFailed(str(exc), status=status, body=body_str) from exc
+
+
 @dataclasses.dataclass(frozen=True)
-class _OpenRouterJudge:
-    model: str
+class LLMJudge(adapter.Adapter[Sequence[dict[str, Any]]]):
+    """OpenAI-compatible binary leaf-judge adapter (OpenRouter by default), called via `scorer.ask` so
+    omni-bench-core handles pre-flight key checks, retries, and real token/USD cost accounting.
+
+    Pass a custom `rubric` (system prompt) and `model`, or subclass `adapter.Adapter` to bring your own judge."""
+
+    name: ClassVar[str] = "llm_judge"
+    keys: ClassVar[tuple[str, ...]] = ("OPENROUTER_API_KEY",)
+    backoff: ClassVar[tuple[float, ...]] = (2.0, 5.0, 15.0)
+
+    model: str = DEFAULT_LLM_MODEL
+    rubric: str = DEFAULT_RUBRIC
     base_url: str = DEFAULT_LLM_BASE_URL
     reasoning_effort: str | None = "low"
-    timeout: float = 120.0
-    attempts: int = 3
 
-    def __call__(self, pairs: Sequence[matchers.LeafPair]) -> list[matchers.Decision]:
+    def missing_keys(self) -> list[str]:
+        return [] if os.environ.get("OPENAI_API_KEY") else super().missing_keys()
+
+    def call(self, items: Sequence[dict[str, Any]], *, timeout: float) -> adapter.Call:
+        client = _openai_client(self.base_url, timeout)
+        req: dict[str, Any] = {
+            "model": self.model,
+            "temperature": 0.0,
+            "messages": [
+                {"role": "system", "content": self.rubric},
+                {"role": "user", "content": json.dumps(list(items), ensure_ascii=False)},
+            ],
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {"name": "leaf_verdicts", "strict": True, "schema": _JUDGE_RESPONSE_SCHEMA},
+            },
+            "timeout": timeout,
+        }
+        if self.reasoning_effort and "openrouter.ai" in self.base_url:
+            req["extra_body"] = {"reasoning": {"effort": self.reasoning_effort}}
+        try:
+            resp = client.chat.completions.create(**req)
+        except Exception as exc:
+            _raise_system_failed(exc)
+        content = resp.choices[0].message.content if resp.choices else None
+        if not content:
+            raise errors.SystemFailed("LLM judge returned empty content", status=502)
+        try:
+            decs = _parse_verdicts_json(content, len(items))
+        except ValueError as exc:
+            raise errors.SystemFailed(str(exc), status=502) from exc
+        raw = [{"match": d.ok, "reason": d.note} for d in decs]
+        return adapter.Call(raw=raw, cost=_usage_cost(resp, self.base_url))
+
+
+@dataclasses.dataclass(frozen=True)
+class RowEmbedder(adapter.Adapter[Sequence[str]]):
+    """OpenAI-compatible embedding adapter (OpenRouter by default), called via `scorer.ask` with cost tracking."""
+
+    name: ClassVar[str] = "row_embedder"
+    keys: ClassVar[tuple[str, ...]] = ("OPENROUTER_API_KEY",)
+    backoff: ClassVar[tuple[float, ...]] = (2.0, 5.0, 15.0)
+
+    model: str = DEFAULT_EMBED_MODEL
+    base_url: str = DEFAULT_LLM_BASE_URL
+
+    def missing_keys(self) -> list[str]:
+        return [] if os.environ.get("OPENAI_API_KEY") else super().missing_keys()
+
+    def call(self, texts: Sequence[str], *, timeout: float) -> adapter.Call:
+        client = _openai_client(self.base_url, timeout)
+        chunk = [t[:8000] if t else " " for t in texts]
+        try:
+            resp = client.embeddings.create(model=self.model, input=chunk, timeout=timeout)
+        except Exception as exc:
+            _raise_system_failed(exc)
+        ordered = sorted(resp.data, key=lambda d: d.index)
+        if len(ordered) != len(chunk):
+            raise errors.SystemFailed(f"embedder returned {len(ordered)} vectors for {len(chunk)} inputs", status=502)
+        return adapter.Call(raw=[list(d.embedding) for d in ordered], cost=_usage_cost(resp, self.base_url))
+
+
+class _CostLedger:
+    """Thread-safe accumulator of judge and embedder call counts, tokens, and billed USD for one document."""
+
+    __slots__ = ("_lock", "judge_usd", "judge_tokens_in", "judge_tokens_out", "judge_calls",
+                 "embed_usd", "embed_calls")
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.judge_usd = 0.0
+        self.judge_tokens_in = 0
+        self.judge_tokens_out = 0
+        self.judge_calls = 0
+        self.embed_usd = 0.0
+        self.embed_calls = 0
+
+    def record_judge(self, cost: dict[str, Any]) -> None:
+        with self._lock:
+            self.judge_calls += 1
+            if isinstance(u := cost.get("usd"), (int, float)): self.judge_usd += float(u)
+            if isinstance(ti := cost.get("tokens_in"), int): self.judge_tokens_in += ti
+            if isinstance(to := cost.get("tokens_out"), int): self.judge_tokens_out += to
+
+    def record_embed(self, cost: dict[str, Any]) -> None:
+        with self._lock:
+            self.embed_calls += 1
+            if isinstance(u := cost.get("usd"), (int, float)): self.embed_usd += float(u)
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "judge_usd": round(self.judge_usd, 6),
+            "judge_tokens_in": self.judge_tokens_in,
+            "judge_tokens_out": self.judge_tokens_out,
+            "judge_calls": self.judge_calls,
+            "embed_usd": round(self.embed_usd, 6),
+            "embed_calls": self.embed_calls,
+        }
+
+
+def _zero_cost_fields() -> dict[str, Any]:
+    return _CostLedger().as_dict()
+
+
+def _ask_judge(judge_adapter: adapter.Adapter, timeout: float,
+               ledger: _CostLedger | None = None) -> matchers.Matcher:
+    def _run_batch(pairs: Sequence[matchers.LeafPair]) -> list[matchers.Decision]:
         if not pairs:
             return []
         items = []
@@ -380,54 +531,20 @@ class _OpenRouterJudge:
             if p.description:
                 entry["description"] = p.description
             items.append(entry)
-        client = _openai_client(self.base_url, self.timeout)
-        extra_body: dict[str, Any] = {}
-        if self.reasoning_effort and "openrouter.ai" in self.base_url:
-            extra_body["reasoning"] = {"effort": self.reasoning_effort}
-        req: dict[str, Any] = {
-            "model": self.model,
-            "temperature": 0.0,
-            "messages": [
-                {"role": "system", "content": _JUDGE_SYSTEM_PROMPT},
-                {"role": "user", "content": json.dumps(items, ensure_ascii=False)},
-            ],
-            "response_format": {
-                "type": "json_schema",
-                "json_schema": {"name": "leaf_verdicts", "strict": True, "schema": _JUDGE_RESPONSE_SCHEMA},
-            },
-            "timeout": self.timeout,
-        }
-        if extra_body:
-            req["extra_body"] = extra_body
+        rec = scorer.ask(judge_adapter, items, timeout=timeout)
+        if ledger is not None:
+            ledger.record_judge(rec.get("cost") or {})
+        out = rec["output"]
+        if not isinstance(out, list) or len(out) != len(pairs):
+            raise errors.Unscored(f"judge {judge_adapter.name} returned malformed output for batch of {len(pairs)}")
+        return [matchers.Decision(bool(x["match"]), str(x.get("reason") or "")) for x in out]
 
-        last_exc: Exception | None = None
-        for attempt in range(self.attempts):
-            try:
-                resp = client.chat.completions.create(**req)
-                content = resp.choices[0].message.content if resp.choices else None
-                if not content:
-                    raise ValueError("LLM judge returned empty content")
-                return _parse_verdicts_json(content, len(pairs))
-            except Exception as exc:
-                if _is_auth_error(exc):
-                    raise PermissionError(f"LLM judge auth/billing error: {exc}") from None
-                last_exc = exc
-                if attempt + 1 < self.attempts and (_is_transient_error(exc) or isinstance(exc, ValueError)):
-                    time.sleep(min(20.0, (1.5 ** attempt) + random.random()))
-                    continue
-                break
-        raise errors.Unscored(f"LLM judge ({self.model}) failed after {self.attempts} attempts: {last_exc}")
+    return _run_batch
 
 
-@dataclasses.dataclass(frozen=True)
-class _OpenRouterEmbedder:
-    model: str
-    base_url: str = DEFAULT_LLM_BASE_URL
-    timeout: float = 120.0
-    attempts: int = 3
-    batch_size: int = 128
-
-    def __call__(self, texts: Sequence[str]):
+def _ask_embedder(embed_adapter: RowEmbedder, timeout: float, batch_size: int = 128,
+                  ledger: _CostLedger | None = None):
+    def _embed(texts: Sequence[str]):
         import numpy as np
 
         if not texts:
@@ -437,7 +554,7 @@ class _OpenRouterEmbedder:
         miss_texts: list[str] = []
         with _EMBED_LOCK:
             for i, t in enumerate(texts):
-                vec = _EMBED_CACHE.get((self.base_url, self.model, t))
+                vec = _EMBED_CACHE.get((embed_adapter.base_url, embed_adapter.model, t))
                 if vec is not None:
                     out[i] = vec
                 else:
@@ -445,44 +562,31 @@ class _OpenRouterEmbedder:
                     miss_texts.append(t)
 
         if miss_texts:
-            client = _openai_client(self.base_url, self.timeout)
             fetched: list[Any] = []
-            for start in range(0, len(miss_texts), self.batch_size):
-                chunk = [t[:8000] if t else " " for t in miss_texts[start:start + self.batch_size]]
-                last_exc: Exception | None = None
-                for attempt in range(self.attempts):
-                    try:
-                        resp = client.embeddings.create(model=self.model, input=chunk, timeout=self.timeout)
-                        ordered = sorted(resp.data, key=lambda d: d.index)
-                        if len(ordered) != len(chunk):
-                            raise ValueError(f"embedder returned {len(ordered)} vectors for {len(chunk)} inputs")
-                        fetched.extend(np.asarray(d.embedding, dtype=np.float32) for d in ordered)
-                        last_exc = None
-                        break
-                    except Exception as exc:
-                        if _is_auth_error(exc):
-                            raise PermissionError(f"embedder auth/billing error: {exc}") from None
-                        last_exc = exc
-                        if attempt + 1 < self.attempts and _is_transient_error(exc):
-                            time.sleep(min(20.0, (1.5 ** attempt) + random.random()))
-                            continue
-                        break
-                if last_exc is not None:
-                    raise errors.Unscored(f"embedder ({self.model}) failed: {last_exc}")
+            for start in range(0, len(miss_texts), batch_size):
+                chunk = miss_texts[start:start + batch_size]
+                rec = scorer.ask(embed_adapter, chunk, timeout=timeout)
+                if ledger is not None:
+                    ledger.record_embed(rec.get("cost") or {})
+                fetched.extend(np.asarray(v, dtype=np.float32) for v in rec["output"])
             with _EMBED_LOCK:
                 if len(_EMBED_CACHE) + len(miss_texts) > _MAX_EMBED_CACHE:
                     _EMBED_CACHE.clear()
                 for i, t, vec in zip(miss_idx, miss_texts, fetched, strict=True):
-                    _EMBED_CACHE[(self.base_url, self.model, t)] = vec
+                    _EMBED_CACHE[(embed_adapter.base_url, embed_adapter.model, t)] = vec
                     out[i] = vec
         return np.vstack(out)
+
+    return _embed
 
 
 @dataclasses.dataclass(frozen=True)
 class LLMMatching(FieldMatching):
-    """Field matching with an LLM binary leaf judge (default: `openai/gpt-6-luna` via OpenRouter) and a
-    hybrid exact + dense-vector row aligner (`openai/text-embedding-3-small`).
+    """Field matching with an LLM binary leaf judge (via `omni_bench_core.scorer.ask`) and a hybrid exact +
+    dense-vector row aligner (`openai/text-embedding-3-small`).
 
+    - Slot in any model and prompt via `model` and `rubric` (default: `DEFAULT_RUBRIC`, where each field's
+      schema `description` is the source of truth), or pass a custom `adapter.Adapter` via `judge=...`;
     - Exact canonical matches (`values.canon_key`) short-circuit before calling the LLM;
     - Identical rows are peeled in `O(N + M)` before calling the embedder;
     - `align='embed'` (default) aligns remaining rows via `exact_weights + top_k_embed` (`O(N + M)` embed
@@ -498,6 +602,7 @@ class LLMMatching(FieldMatching):
     cache: ClassVar[bool] = True
 
     model: str = DEFAULT_LLM_MODEL
+    rubric: str = DEFAULT_RUBRIC
     base_url: str = DEFAULT_LLM_BASE_URL
     embed_model: str | None = DEFAULT_EMBED_MODEL
     align: str = "embed"
@@ -507,7 +612,7 @@ class LLMMatching(FieldMatching):
     batch_workers: int = 4
     reasoning_effort: str | None = "low"
     timeout: float = 120.0
-    attempts: int = 3
+    judge: adapter.Adapter | None = None
 
     def __post_init__(self) -> None:
         if self.align not in ("embed", "embed_llm", "exact"):
@@ -522,40 +627,42 @@ class LLMMatching(FieldMatching):
             raise ValueError(f"batch_size must be at least 1, got {self.batch_size!r}")
         if self.batch_workers < 1:
             raise ValueError(f"batch_workers must be at least 1, got {self.batch_workers!r}")
-        if self.attempts < 1:
-            raise ValueError(f"attempts must be at least 1, got {self.attempts!r}")
 
-    def matcher(self, *, cache: dict | None = None) -> matchers.Matcher:
-        """Exact canonical short-circuit followed by deduplicated, concurrently batched LLM judging."""
-        judge = _OpenRouterJudge(
+    def judge_adapter(self) -> adapter.Adapter:
+        """The judge adapter: the caller's custom `judge`, or `LLMJudge` configured from this scorer's fields."""
+        if self.judge is not None:
+            return self.judge
+        return LLMJudge(
             model=self.model,
+            rubric=self.rubric,
             base_url=self.base_url,
             reasoning_effort=self.reasoning_effort,
-            timeout=self.timeout,
-            attempts=self.attempts,
         )
-        batched_judge = matchers.batched(judge, self.batch_size, max_workers=self.batch_workers)
+
+    def embedder_adapter(self) -> RowEmbedder:
+        """The row-embedding adapter used by `align='embed'` and `align='embed_llm'`."""
+        assert self.embed_model is not None
+        return RowEmbedder(model=self.embed_model, base_url=self.base_url)
+
+    def matcher(self, *, cache: dict | None = None, _ledger: _CostLedger | None = None) -> matchers.Matcher:
+        """Exact canonical short-circuit followed by deduplicated, concurrently batched LLM judging."""
+        ask = _ask_judge(self.judge_adapter(), self.timeout, ledger=_ledger)
+        batched_judge = matchers.batched(ask, self.batch_size, max_workers=self.batch_workers)
         return matchers.any_of(matchers.exact, matchers.dedup(batched_judge, cache=cache))
 
-    def aligner(self, *, cache: dict | None = None) -> pairing.Pairer:
+    def aligner(self, *, cache: dict | None = None, _ledger: _CostLedger | None = None) -> pairing.Pairer:
         """Row aligner: exact, hybrid exact+vector (`embed`), or hybrid with margin-based LLM refinement
         (`embed_llm`, sharing `cache` with `matcher`)."""
         if self.align == "exact":
             return pairing.pair_exact
-        assert self.embed_model is not None
-        embedder = _OpenRouterEmbedder(
-            model=self.embed_model,
-            base_url=self.base_url,
-            timeout=self.timeout,
-            attempts=self.attempts,
-        )
+        embed_fn = _ask_embedder(self.embedder_adapter(), self.timeout, ledger=_ledger)
         hybrid = pairing.add(
             pairing.exact_weights,
-            pairing.top_k_embed(embedder, k=self.top_k, threshold=self.embed_threshold),
+            pairing.top_k_embed(embed_fn, k=self.top_k, threshold=self.embed_threshold),
         )
         if self.align == "embed":
             return pairing.pair_pipeline(hybrid, min_weight=self.embed_threshold)
-        m = self.matcher(cache=cache)
+        m = self.matcher(cache=cache, _ledger=_ledger)
         stage = pairing.lock_confident(
             fast=hybrid,
             slow=pairing.leaf_weights(m),
@@ -567,17 +674,37 @@ class LLMMatching(FieldMatching):
         return pairing.pair_pipeline(stage)
 
     def score(self, pred: dict[str, Any], gold: Gold) -> scorer.Score:
-        _api_key(self.base_url)
+        if missing := self.judge_adapter().missing_keys():
+            raise PermissionError(f"{self.name} requires {', '.join(missing)} in the environment")
+        ledger = _CostLedger()
         doc_cache: dict = {}
         got = compare.score(
             pred,
             gold.extraction,
             gold.schema,
             verdicts=True,
-            matcher=self.matcher(cache=doc_cache),
-            aligner=self.aligner(cache=doc_cache),
+            matcher=self.matcher(cache=doc_cache, _ledger=ledger),
+            aligner=self.aligner(cache=doc_cache, _ledger=ledger),
         )
-        return scorer.Score(got, [v._asdict() for v in got.pop("verdicts")])
+        verdicts = [v._asdict() for v in got.pop("verdicts")]
+        return scorer.Score({**got, **ledger.as_dict()}, verdicts)
+
+    def score_failure(self, gold: Gold) -> scorer.Score:
+        got = compare.score(None, gold.extraction, gold.schema, verdicts=True)
+        verdicts = [v._asdict() for v in got.pop("verdicts")]
+        return scorer.Score({**got, **_zero_cost_fields()}, verdicts)
+
+    def summarize(self, lines: Sequence[scorer.Line]) -> scorer.Summary:
+        base = super().summarize(lines)
+        return {
+            **base,
+            "judge_usd": round(sum(float(x.get("judge_usd") or 0.0) for x in lines), 6),
+            "judge_tokens_in": sum(int(x.get("judge_tokens_in") or 0) for x in lines),
+            "judge_tokens_out": sum(int(x.get("judge_tokens_out") or 0) for x in lines),
+            "judge_calls": sum(int(x.get("judge_calls") or 0) for x in lines),
+            "embed_usd": round(sum(float(x.get("embed_usd") or 0.0) for x in lines), 6),
+            "embed_calls": sum(int(x.get("embed_calls") or 0) for x in lines),
+        }
 
 
 def gold(doc: Any) -> dict:

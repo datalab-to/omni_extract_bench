@@ -152,9 +152,10 @@ def prepare(pred: Any, gold: Any, schema: Any,
 
 
 def _unpair_zero_match_rows(gold_leaves: Leaves, pred_leaves: Leaves, ordered: frozenset[Address],
-                            by_addr: dict[Address, matchers.Decision]) -> Leaves:
+                            by_addr: dict[Address, matchers.Decision]) -> tuple[Leaves, dict[Address, str]]:
     """Re-labels any paired unordered array element that earned zero matched leaves under `by_addr` to an
-    unpaired prediction-only label (`p...`), preserving METRIC_SPEC §3.3 under decoupled alignment."""
+    unpaired prediction-only label (`p...`), preserving METRIC_SPEC §3.3 under decoupled alignment. Also
+    returns a map of preserved judge notes for the un-paired gold and pred addresses."""
     gold_prefixes: set[Address] = set()
     for a in gold_leaves:
         for d, step in enumerate(a):
@@ -182,7 +183,7 @@ def _unpair_zero_match_rows(gold_leaves: Leaves, pred_leaves: Leaves, ordered: f
 
     dead = sorted(paired_rows - ok_prefixes, key=len)
     if not dead:
-        return pred_leaves
+        return pred_leaves, {}
 
     renames: dict[Address, Address] = {}
     for row_prefix in dead:
@@ -199,8 +200,9 @@ def _unpair_zero_match_rows(gold_leaves: Leaves, pred_leaves: Leaves, ordered: f
         renames[row_prefix] = arr_prefix + ((INDEX, label),)
 
     if not renames:
-        return pred_leaves
+        return pred_leaves, {}
     out: Leaves = {}
+    notes: dict[Address, str] = {}
     for a, v in pred_leaves.items():
         moved = a
         for d in range(1, len(a) + 1):
@@ -208,7 +210,11 @@ def _unpair_zero_match_rows(gold_leaves: Leaves, pred_leaves: Leaves, ordered: f
                 moved = new_prefix + a[d:]
                 break
         out[moved] = v
-    return out
+        if moved != a and (dec := by_addr.get(a)) is not None and dec.note:
+            note = f"unpaired: {dec.note}"
+            notes[a] = note
+            notes[moved] = note
+    return out, notes
 
 
 def finish(plan: Plan, decisions: Sequence[bool | matchers.Decision], *,
@@ -222,8 +228,10 @@ def finish(plan: Plan, decisions: Sequence[bool | matchers.Decision], *,
     if len(decs) != len(plan.pairs):
         raise ValueError(f"finish expected {len(plan.pairs)} decisions for plan.pairs, got {len(decs)}")
     by_addr = dict(zip(plan.shared, decs, strict=True))
-    pred_leaves = (_unpair_zero_match_rows(plan.gold_leaves, plan.pred_leaves, plan.ordered, by_addr)
-                   if drop_zero_match_rows else plan.pred_leaves)
+    if drop_zero_match_rows:
+        pred_leaves, unpair_notes = _unpair_zero_match_rows(plan.gold_leaves, plan.pred_leaves, plan.ordered, by_addr)
+    else:
+        pred_leaves, unpair_notes = plan.pred_leaves, {}
     gold_leaves = plan.gold_leaves
     shared = set(gold_leaves) & set(pred_leaves)
     only_gold = set(gold_leaves) - shared
@@ -264,8 +272,10 @@ def finish(plan: Plan, decisions: Sequence[bool | matchers.Decision], *,
                 note = dec.note or None
             elif a in only_gold:
                 result = "unfound"
+                note = unpair_notes.get(a)
             else:
                 result = extra_kind[a]
+                note = unpair_notes.get(a)
             per_address.append(Verdict(a, gold_leaves.get(a), pred_leaves.get(a),
                                        gold_canon=gold_canon, pred_canon=pred_canon,
                                        result=result, note=note))

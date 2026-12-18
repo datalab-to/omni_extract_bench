@@ -335,12 +335,15 @@ def test_decoupled_zero_match_rows_are_unpaired_by_default():
     gold = {"rows": [{"a": "x", "b": "y"}]}
     pred = {"rows": [{"a": "q", "b": "z"}]}
     aligner = pair_pipeline(pairing.cross_encoder(lambda ps: [0.9 for _ in ps]), peel_exact=False)
+    reject = lambda ps: [Decision(False, "different values") for _ in ps]
 
-    strict = score(pred, gold, schema, matcher=matchers.exact, aligner=aligner)
+    strict = score(pred, gold, schema, matcher=reject, aligner=aligner, verdicts=True)
     assert (strict["matched_rows"], strict["misread"], strict["unfound"], strict["invented_item"]) == (0, 0, 2, 2)
     assert strict["total"] == 4
+    # Judge notes survive un-pairing on both unfound and invented_item verdicts.
+    assert all(v.note == "unpaired: different values" for v in strict["verdicts"])
 
-    kept = score(pred, gold, schema, matcher=matchers.exact, aligner=aligner, drop_zero_match_rows=False)
+    kept = score(pred, gold, schema, matcher=reject, aligner=aligner, drop_zero_match_rows=False)
     assert (kept["matched_rows"], kept["misread"], kept["unfound"], kept["invented_item"]) == (1, 2, 0, 0)
     assert kept["total"] == 2
 
@@ -775,16 +778,20 @@ def test_add_stage_breaks_constant_column_ties_with_vector_similarity():
 
 
 def test_llm_matching_verdict_parser_and_mocked_end_to_end(monkeypatch):
+    import dataclasses
     import json
     from types import SimpleNamespace
-    from omni_bench_core import errors
+    from typing import ClassVar
+    from omni_bench_core import adapter, errors
     from omni_extract_bench.scorers.field_matching import Gold, LLMMatching
     from omni_extract_bench.scorers.field_matching import field_matching as fm_mod
 
-    # 1. Verdict JSON parser validation
+    # 1. Verdict JSON parser validation (including optional markdown code fences)
     parsed = fm_mod._parse_verdicts_json(
-        json.dumps({"verdicts": [{"id": 1, "match": False, "reason": "different entity"},
-                                 {"id": 0, "match": True, "reason": "standard abbreviation"}]}),
+        "```json\n" + json.dumps({"verdicts": [
+            {"id": 1, "match": False, "reason": "different entity"},
+            {"id": 0, "match": True, "reason": "standard abbreviation"},
+        ]}) + "\n```",
         2,
     )
     assert parsed == [Decision(True, "standard abbreviation"), Decision(False, "different entity")]
@@ -793,9 +800,9 @@ def test_llm_matching_verdict_parser_and_mocked_end_to_end(monkeypatch):
     with pytest.raises(ValueError, match="boolean"):
         fm_mod._parse_verdicts_json(json.dumps({"verdicts": [{"id": 0, "match": "yes", "reason": "ok"}]}), 1)
 
-    # 2. End-to-end mocked OpenRouter client (embeddings + chat completions)
+    # 2. End-to-end mocked OpenRouter client through scorer.ask (slottable rubric + real cost accounting)
     embed_batches: list[list[str]] = []
-    judge_payloads: list[list[dict]] = []
+    judge_payloads: list[tuple[str, list[dict]]] = []
 
     class FakeClient:
         class embeddings:
@@ -806,23 +813,27 @@ def test_llm_matching_verdict_parser_and_mocked_end_to_end(monkeypatch):
                 for idx, txt in enumerate(input):
                     vec = [1.0, 0.0] if ("IBM" in txt or "International" in txt) else [0.0, 1.0]
                     data.append(SimpleNamespace(index=idx, embedding=vec))
-                return SimpleNamespace(data=data)
+                usage = SimpleNamespace(prompt_tokens=20, completion_tokens=0, cost=0.0001)
+                return SimpleNamespace(data=data, usage=usage)
 
         class chat:
             class completions:
                 @staticmethod
                 def create(**req):
+                    rubric_sent = req["messages"][0]["content"]
                     items = json.loads(req["messages"][1]["content"])
-                    judge_payloads.append(items)
+                    judge_payloads.append((rubric_sent, items))
                     verdicts = []
                     for it in items:
                         ok = ("IBM" in str(it["pred"]) and "International" in str(it["gold"])) or (
                             "Alphabet" in str(it["pred"]) and "Alphabet" in str(it["gold"])
                         )
                         verdicts.append({"id": it["id"], "match": ok, "reason": "same" if ok else "diff"})
-                    return SimpleNamespace(choices=[SimpleNamespace(
-                        message=SimpleNamespace(content=json.dumps({"verdicts": verdicts}))
-                    )])
+                    usage = SimpleNamespace(prompt_tokens=150, completion_tokens=40, cost=0.00025)
+                    return SimpleNamespace(
+                        choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps({"verdicts": verdicts})))],
+                        usage=usage,
+                    )
 
     monkeypatch.setenv("OPENROUTER_API_KEY", "sk-test-fake")
     monkeypatch.setattr(fm_mod, "_openai_client", lambda base_url, timeout: FakeClient())
@@ -843,36 +854,49 @@ def test_llm_matching_verdict_parser_and_mocked_end_to_end(monkeypatch):
         {"currency": "USD", "issuer": "IBM"},
     ]}
 
-    lm = LLMMatching(model="openai/gpt-6-luna", align="embed", batch_size=10, batch_workers=2)
+    custom_rubric = "CUSTOM RUBRIC: follow description strictly."
+    lm = LLMMatching(model="openai/gpt-6-luna", rubric=custom_rubric, align="embed", batch_size=10, batch_workers=2)
     got = lm.score(pred, Gold(gold, schema))
     assert got.result["accuracy"] == 1.0
     assert got.result["matched_rows"] == 3
+    assert got.result["judge_calls"] == 1
+    assert got.result["judge_usd"] == pytest.approx(0.00025)
+    assert got.result["judge_tokens_in"] == 150
+    assert got.result["judge_tokens_out"] == 40
+    assert got.result["embed_calls"] == 1
+    assert got.result["embed_usd"] == pytest.approx(0.0001)
+    # Failure result keys match scored result keys (omni-bench-core invariant) and summarize totals costs.
+    fail = lm.score_failure(Gold(gold, schema))
+    assert set(fail.result) == set(got.result)
+    summ = lm.summarize([{"row": {"suite": "s"}, **got.result}, {"row": {"suite": "s"}, **fail.result}])
+    assert summ["judge_usd"] == pytest.approx(0.00025)
+    assert summ["embed_usd"] == pytest.approx(0.0001)
+    assert summ["judge_calls"] == 1
     # Exact Co was peeled before embedding (only 2 pred + 2 gold non-identical rows embedded).
     assert sum(len(b) for b in embed_batches) == 4
-    # Exact leaves (Exact Co + 3x USD) skipped LLM; only the 2 non-exact issuers hit LLM with description!
-    sent_items = [it for batch in judge_payloads for it in batch]
+    # Custom rubric was passed as the system prompt, and only the 2 non-exact issuers hit the judge.
+    assert judge_payloads[0][0] == custom_rubric
+    sent_items = [it for _, batch in judge_payloads for it in batch]
     assert len(sent_items) == 2
     assert all(it["description"] == "Legal company name" for it in sent_items)
 
-    # 3. Missing key fails loudly with PermissionError
+    # 3. Missing key fails loudly with PermissionError before any call
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     with pytest.raises(PermissionError, match="OPENROUTER_API_KEY"):
         lm.score(pred, Gold(gold, schema))
 
-    # 4. Exhausted transient errors raise errors.Unscored so omni-bench-core can resume
-    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-test-fake")
+    # 4. Bring-your-own judge adapter: exhausted transient failure raises errors.Unscored via scorer.ask
+    @dataclasses.dataclass(frozen=True)
+    class FailingJudge(adapter.Adapter):
+        name: ClassVar[str] = "failing_judge"
+        retries: ClassVar[int] = 0
 
-    class FailingClient(FakeClient):
-        class chat:
-            class completions:
-                @staticmethod
-                def create(**req):
-                    raise TimeoutError("rate limited")
+        def call(self, items, *, timeout):
+            raise errors.SystemFailed("rate limited", status=429)
 
-    monkeypatch.setattr(fm_mod, "_openai_client", lambda base_url, timeout: FailingClient())
-    lm_fail = LLMMatching(model="openai/gpt-6-luna", align="exact", attempts=1)
-    with pytest.raises(errors.Unscored, match="failed after 1 attempts"):
+    lm_fail = LLMMatching(align="exact", judge=FailingJudge())
+    with pytest.raises(errors.Unscored, match="failing_judge"):
         lm_fail.score({"holdings": [{"currency": "USD", "issuer": "IBM"}]},
                       Gold({"holdings": [{"currency": "USD", "issuer": "International Business Machines"}]}, schema))
 
