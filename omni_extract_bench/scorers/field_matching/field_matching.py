@@ -19,7 +19,7 @@ from typing import Any, ClassVar, NamedTuple
 from omni_bench_core import errors, scorer
 
 from ... import data
-from . import compare
+from . import compare, matchers, pairing
 
 
 class Gold(NamedTuple):
@@ -79,6 +79,123 @@ class FieldMatching(scorer.Scorer[data.Doc, Gold, dict[str, Any]]):
             by_suite[x["row"]["suite"]].append(x)
         m = metrics(lines)
         return {**m, "per_suite": {s: {"rows": len(v), **metrics(v)} for s, v in sorted(by_suite.items())}}
+
+
+FUZZY_METRICS = ("ratio", "token_sort_ratio", "token_set_ratio", "partial_ratio", "WRatio", "QRatio")
+
+
+def _rapidfuzz_scorer(metric: str):
+    try:
+        from rapidfuzz import fuzz, process
+    except ImportError:
+        if metric == "ratio":
+            return None, None
+        raise ImportError(
+            f"fuzzy metric {metric!r} requires rapidfuzz; install it with "
+            "`pip install 'omni-extract-bench[fuzzy]'` or use metric='ratio'"
+        ) from None
+    return getattr(fuzz, metric), process
+
+
+@dataclasses.dataclass(frozen=True)
+class _RapidFuzzPair:
+    metric: str
+
+    def __call__(self, a: str, b: str) -> float:
+        fn, _ = _rapidfuzz_scorer(self.metric)
+        if fn is None:
+            return matchers._default_sim(a, b)
+        return float(fn(a, b)) / 100.0
+
+
+@dataclasses.dataclass(frozen=True)
+class _FuzzyColumnMatrix:
+    metric: str
+    threshold: float
+    text_only: bool = True
+    rtol: float = 0.0
+
+    def __call__(self, u_p: Sequence[Any], u_g: Sequence[Any]):
+        import numpy as np
+
+        n, m = len(u_p), len(u_g)
+        out = np.zeros((n, m), dtype=np.float64)
+        p_idx = [i for i, v in enumerate(u_p) if not self.text_only or matchers.is_text(v)]
+        g_idx = [j for j, v in enumerate(u_g) if not self.text_only or matchers.is_text(v)]
+        if p_idx and g_idx:
+            ps = [matchers._default_norm(u_p[i]) for i in p_idx]
+            gs = [matchers._default_norm(u_g[j]) for j in g_idx]
+            fn, process = _rapidfuzz_scorer(self.metric)
+            if fn is not None and process is not None:
+                sub = process.cdist(ps, gs, scorer=fn, score_cutoff=self.threshold * 100.0, dtype=np.float32)
+                sub = np.asarray(sub, dtype=np.float64) / 100.0
+            else:
+                sub = np.empty((len(ps), len(gs)), dtype=np.float64)
+                for ii, a in enumerate(ps):
+                    for jj, b in enumerate(gs):
+                        sub[ii, jj] = matchers._default_sim(a, b)
+            out[np.ix_(p_idx, g_idx)] = sub
+        if self.rtol > 0.0:
+            p_nums = [(i, d) for i, v in enumerate(u_p) if (d := matchers._parse_number(v)) is not None]
+            g_nums = [(j, d) for j, v in enumerate(u_g) if (d := matchers._parse_number(v)) is not None]
+            if p_nums and g_nums:
+                p_i = np.array([i for i, _ in p_nums], dtype=np.int32)
+                g_j = np.array([j for j, _ in g_nums], dtype=np.int32)
+                p_f = np.array([float(d) for _, d in p_nums], dtype=np.float64)[:, None]
+                g_f = np.array([float(d) for _, d in g_nums], dtype=np.float64)[None, :]
+                ok = np.abs(p_f - g_f) <= self.rtol * np.abs(g_f)
+                out[np.ix_(p_i, g_j)] = np.where(ok, 1.0, out[np.ix_(p_i, g_j)])
+        return out
+
+
+@dataclasses.dataclass(frozen=True)
+class FuzzyMatching(FieldMatching):
+    """Field matching with binary fuzzy string similarity (uses `rapidfuzz` when installed, else stdlib
+    `difflib` for `metric='ratio'`).
+
+    By default (`text_only=True`), numbers, dates, times, and digit-only identifiers stay exact so dates
+    and amounts never false-match by edit distance. Set `rtol > 0` to also allow relative numeric
+    tolerance, and `align='exact'` to keep canonical row alignment while using fuzzy leaf scoring."""
+
+    name: ClassVar[str] = "fuzzy_matching"
+    threshold: float = 0.85
+    metric: str = "ratio"
+    align: str = "fuzzy"
+    text_only: bool = True
+    rtol: float = 0.0
+
+    def __post_init__(self) -> None:
+        if not 0.0 <= self.threshold <= 1.0:
+            raise ValueError(f"threshold must be in [0, 1], got {self.threshold!r}")
+        if self.metric not in FUZZY_METRICS:
+            raise ValueError(f"metric must be one of {FUZZY_METRICS}, got {self.metric!r}")
+        if self.align not in ("fuzzy", "exact"):
+            raise ValueError(f"align must be 'fuzzy' or 'exact', got {self.align!r}")
+        if self.rtol < 0.0:
+            raise ValueError(f"rtol must be non-negative, got {self.rtol!r}")
+        # Validate optional dependency eagerly before launching workers.
+        _rapidfuzz_scorer(self.metric)
+
+    def matcher(self) -> matchers.Matcher:
+        """The composed binary leaf matcher for this configuration."""
+        parts: list[matchers.Matcher] = [matchers.exact]
+        if self.rtol > 0.0:
+            parts.append(matchers.numeric(rtol=self.rtol))
+        parts.append(matchers.fuzzy(self.threshold, score_fn=_RapidFuzzPair(self.metric), text_only=self.text_only))
+        return matchers.any_of(*parts)
+
+    def aligner(self) -> pairing.Pairer:
+        """The row aligner for this configuration."""
+        if self.align == "exact":
+            return pairing.pair_exact
+        mat = _FuzzyColumnMatrix(self.metric, self.threshold, self.text_only, self.rtol)
+        col = pairing.column_sim(mat, threshold=self.threshold, exact_shortcut=True)
+        return pairing.pair_pipeline(pairing.union(pairing.exact_weights, col), min_weight=self.threshold)
+
+    def score(self, pred: dict[str, Any], gold: Gold) -> scorer.Score:
+        got = compare.score(pred, gold.extraction, gold.schema, verdicts=True,
+                            matcher=self.matcher(), aligner=self.aligner())
+        return scorer.Score(got, [v._asdict() for v in got.pop("verdicts")])
 
 
 def gold(doc: Any) -> dict:

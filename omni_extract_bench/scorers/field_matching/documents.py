@@ -260,6 +260,55 @@ def _document_arrays(node: Any, prefix: Address = ()) -> list[Address]:
     return out
 
 
+def schema_map(schema: Any, prefix: Address = (),
+               _inherited: dict[str, Any] | None = None) -> dict[Address, dict]:
+    """Every slot a schema declares, mapped from its node key to its unwrapped schema node.
+
+    Outer metadata (such as `description`, `title` or `evaluation_config`) on an `anyOf`/`oneOf`/`allOf`
+    wrapper takes precedence over the unwrapped branch (for example a generic `$ref` type). `evaluation_config`
+    is inherited from the nearest ancestor that sets it; scalar array `items` (at any nesting depth, such as
+    `matrix[*][*]`) also inherit `description` from their enclosing array when they don't set their own.
+    Nothing inside an `additionalProperties` object counts, since it isn't graded."""
+    if isinstance(schema, dict) and is_open_map(schema):
+        return {}
+    inner = unwrap_schema(schema) if isinstance(schema, dict) else {}
+    if is_open_map(inner):
+        return {}
+    if isinstance(schema, dict) and inner is not schema:
+        outer = {k: v for k, v in schema.items() if k not in ("anyOf", "oneOf", "allOf")}
+        merged = inner | outer
+    else:
+        merged = inner
+    if _inherited:
+        merged = _inherited | merged
+    props, item = merged.get("properties") or {}, merged.get("items")
+    out: dict[Address, dict] = {prefix: merged} if prefix else {}
+    prop_inh = {"evaluation_config": merged["evaluation_config"]} if "evaluation_config" in merged else None
+    for key, sub in props.items():
+        out.update(schema_map(sub, prefix + ((KEY, key),), prop_inh))
+    if item is not None:
+        item_inner = unwrap_schema(item) if isinstance(item, dict) else {}
+        item_has_props = bool(item_inner.get("properties"))
+        item_inh: dict[str, Any] = {}
+        if "evaluation_config" in merged:
+            item_inh["evaluation_config"] = merged["evaluation_config"]
+        if not item_has_props and "description" in merged:
+            item_inh["description"] = merged["description"]
+        out.update(schema_map(item, prefix + ((INDEX, None),), item_inh or None))
+    return out
+
+
+def descriptions(address: Address, smap: dict[Address, dict]) -> tuple[str, ...]:
+    """Every distinct schema description from the outermost ancestor down to `address`."""
+    nk = node_key(address)
+    seen: list[str] = []
+    for d in range(1, len(nk) + 1):
+        desc = smap.get(nk[:d], {}).get("description")
+        if isinstance(desc, str) and desc and (not seen or seen[-1] != desc):
+            seen.append(desc)
+    return tuple(seen)
+
+
 def _schema_nodes(schema: Any, prefix: Address = ()) -> set[Address]:
     """Every name the schema declares, as node keys: the slots on offer.
 
@@ -275,16 +324,7 @@ def _schema_nodes(schema: Any, prefix: Address = ()) -> set[Address]:
     ...     key=format_node)]
     ['n', 'rows', 'rows[*]', 'rows[*].q']
     """
-    schema = unwrap_schema(schema) if isinstance(schema, dict) else {}
-    if is_open_map(schema):
-        return set()
-    props, item = schema.get("properties") or {}, schema.get("items")
-    out: set[Address] = {prefix} if prefix else set()
-    for key, sub in props.items():
-        out |= _schema_nodes(sub, prefix + ((KEY, key),))
-    if item is not None:
-        out |= _schema_nodes(item, prefix + ((INDEX, None),))
-    return out
+    return set(schema_map(schema, prefix))
 
 
 def _classify_extra(address: Address, slots: set[Address]) -> str:

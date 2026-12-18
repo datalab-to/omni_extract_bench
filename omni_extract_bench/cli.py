@@ -138,7 +138,32 @@ def scorers() -> dict[str, type]:
     """The scorers a config may name, by name."""
     from .scorers import field_matching
 
-    return {field_matching.FieldMatching.name: field_matching.FieldMatching}
+    return {
+        field_matching.FieldMatching.name: field_matching.FieldMatching,
+        field_matching.FuzzyMatching.name: field_matching.FuzzyMatching,
+    }
+
+
+def build_scorers(names: list[str], raw_options: str | None = None) -> list[Any]:
+    """Instantiates scorers by name with optional JSON options (bare for one scorer, or keyed by name)."""
+    available = scorers()
+    unknown = [n for n in names if n not in available]
+    if unknown:
+        raise ValueError(f"unknown scorer {', '.join(repr(n) for n in unknown)}; "
+                         f"available: {', '.join(sorted(available))}")
+    opts = read_object_or_json(raw_options, "--scorer-options") if raw_options else {}
+    keyed = bool(opts) and set(opts) <= set(available) and all(isinstance(v, dict) for v in opts.values())
+    if len(names) > 1 and opts and not keyed:
+        raise ValueError("--scorer-options with multiple scorers must be keyed by scorer name, "
+                         f"e.g. '{{\"{names[-1]}\": {{...}}}}'")
+    out = []
+    for name in names:
+        kw = opts.get(name, {}) if keyed else opts
+        try:
+            out.append(available[name](**kw))
+        except TypeError as exc:
+            raise ValueError(f"bad options for scorer {name!r}: {exc}") from None
+    return out
 
 
 def cmd_init(args) -> int:
@@ -188,16 +213,19 @@ def launched(args, c: config.Config, out: pathlib.Path, resume: str | None = Non
 
 
 def cmd_grade(args) -> int:
+    from omni_bench_core import benchmark as core_benchmark
     from omni_bench_core import run
 
-    from . import benchmark
+    from . import task
 
     folder = run.Run.at(args.folder)
     said = folder.settings()
     dataset = args.dataset or said.get("dataset") or data.DEFAULT_DATASET
     if args.dataset is None and said.get("dataset_commit"): dataset = f"{dataset}@{said['dataset_commit']}"
     manifest = args.manifest or said.get("manifest") or data.MANIFEST
-    _print(benchmark.default(dataset, manifest).grade(folder, partial=args.partial, details=not args.no_details))
+    chosen = build_scorers(args.scorer or ["field_matching"], args.scorer_options)
+    b = core_benchmark.Benchmark(task.Extract(), dataset, chosen, manifest)
+    _print(b.grade(folder, partial=args.partial, details=not args.no_details))
     return 0
 
 
@@ -208,7 +236,11 @@ def cmd_score(args) -> int:
         ("--pred", args.pred), ("--gold", args.gold), ("--schema", args.schema)))
     # Note: a bare --order-matters is every array, as the library's `order_matters=True`.
     order = True if args.order_matters == [] else tuple(args.order_matters or ())
-    result = field_matching.score(pred, gold, schema, order_matters=order, verdicts=args.details)
+    chosen = build_scorers([args.scorer], args.scorer_options)[0]
+    kw: dict[str, Any] = {}
+    if isinstance(chosen, field_matching.FuzzyMatching):
+        kw = {"matcher": chosen.matcher(), "aligner": chosen.aligner()}
+    result = field_matching.score(pred, gold, schema, order_matters=order, verdicts=args.details, **kw)
     if args.details:
         result["verdicts"] = [v._asdict() for v in result["verdicts"]]
     _print(result)
@@ -332,6 +364,10 @@ def parser() -> argparse.ArgumentParser:
                                                     f"{data.DEFAULT_DATASET})")
     g.add_argument("--manifest", default=None, help="a manifest inside the dataset (default: the run's own, else "
                                                      "manifest.parquet)")
+    g.add_argument("--scorer", nargs="+", default=None, metavar="NAME",
+                   help="scorers to grade with (default: field_matching; also: fuzzy_matching)")
+    g.add_argument("--scorer-options", default=None, metavar="JSON",
+                   help="options for --scorer, inline JSON or a file, e.g. '{\"threshold\": 0.85}'")
     g.add_argument("--no-details", action="store_true", help="don't write each document's per-address breakdown")
     g.add_argument("--no-verdicts", action="store_true", help=argparse.SUPPRESS)
     g.add_argument("--score-workers", type=int, help=argparse.SUPPRESS)
@@ -343,6 +379,10 @@ def parser() -> argparse.ArgumentParser:
     sg.add_argument("--gold", help="the ground truth, JSON")
     sg.add_argument("--gt", help=argparse.SUPPRESS)
     s.add_argument("--schema", required=True, help="the JSON Schema the prediction was generated against")
+    s.add_argument("--scorer", default="field_matching", metavar="NAME",
+                   help="scorer to use (default: field_matching; also: fuzzy_matching)")
+    s.add_argument("--scorer-options", default=None, metavar="JSON",
+                   help="options for --scorer, inline JSON or a file, e.g. '{\"threshold\": 0.85}'")
     s.add_argument("--details", action="store_true", help="include the breakdown: one verdict per address")
     s.add_argument("--verdicts", action="store_true", help=argparse.SUPPRESS)
     s.add_argument("--order-matters", nargs="*", metavar="ARRAY",
