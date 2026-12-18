@@ -204,27 +204,29 @@ Rules (in priority order):
 1. Field description is the source of truth: read `description` first. If it specifies a language, format, \
 unit, precision, rounding, or inclusion/exclusion rule, enforce it strictly.
 2. Same factual content -> `match: true`:
-   - Cosmetic differences: formatting, punctuation, whitespace, capitalisation, LaTeX notation \
-(`\\tanh^{-1} \\frac{1}{2}` == `\\tanh^{-1}\\left(\\frac12\\right)`), or equivalent dates/times \
+   - Cosmetic differences: formatting, punctuation, whitespace, capitalisation, equivalent notation (such as \
+LaTeX `\\tanh^{-1} \\frac{1}{2}` == `\\tanh^{-1}\\left(\\frac12\\right)`), or equivalent dates/times \
 (`Monday, January 12, 2026` == `2026-01-12`, `15/11/50` == `15/11/1950`).
    - Standard abbreviations, expansions, or unit spellings (`Lethbridge, AB` == `Lethbridge, Alberta`; \
 `IBM` == `International Business Machines`).
    - Benign 1-character OCR noise in long prose that does not alter meaning, a proper name, a number, or a code.
    - An accurate translation of `gold` into another language, ONLY when `description` does not specify a language.
+   - For a field asking for a final answer or value (whose `description` does not ask for derivation or \
+working), match when the final answer is identical even if one side also includes intermediate steps.
 3. Different factual content -> `match: false`:
    - Any different number, sign, unit, date, time, entity, or name initial.
-   - Any difference in an identifier or code (VIN, patent number, GSTIN, invoice/account/part number).
+   - Any difference in an identifier or code, including a changed character or a dropped/added prefix or \
+suffix (VIN, patent number, GSTIN, invoice/account/part code).
    - Garbled OCR that corrupts words or tokens (`GOA PIST` != `GOA PIKT`).
 4. Dropped or added qualifiers/scope -> `match: false`:
    - Omitting or adding a meaningful qualifier, dosage, grade level, constraint, or review note is ALWAYS \
-`match: false`. Never return `match: true` if your own reason notes that a meaningful detail was omitted or added.
+`match: false`. Unless Rule 2 applies, never return `match: true` if your own reason notes that a meaningful \
+detail was omitted or added.
    - A field described as a "summary" may shorten wording, but must never drop a factual constraint (such as \
 a timeframe, scope, dosage, or condition).
    - Restating or clarifying the same point in prose is `match: true`, while adding new substantive facts, \
 claims, or scope that `gold` did not state is `match: false` (especially on short atomic fields such as \
 status, outcome, label, or name).
-   - For answer/value fields whose `description` does not ask for working or derivation, match when the final \
-answer is identical even if one side also includes intermediate calculation.
    - For multi-step fields whose `description` asks for detailed, step-wise, or verbatim criteria, require \
 every substantive step and result/mark allocation to be present, while allowing paraphrased wording or \
 equivalent notation.
@@ -234,9 +236,10 @@ Worked examples:
 - gold="Monday, January 12, 2026", pred="2026-01-12" -> match=true ("same calendar date")
 - gold="Đã thanh toán", pred="Paid", description="" -> match=true ("accurate translation, no language rule")
 - gold="Đã thanh toán", pred="Paid", description="Keep original Vietnamese text" -> match=false ("violates description language rule")
-- gold="The sum is 2(cos^4(pi/8) + sin^4(pi/8)) = 3/2.", pred="The sum is 3/2.", description="Correct answer" -> match=true ("same final answer; working not required")
+- gold="2 + 2 = 4", pred="4", description="Final answer" -> match=true ("same final answer; working not required")
 - gold="GRADE XI MATHEMATICS", pred="MATHEMATICS" -> match=false ("drops Grade XI qualifier")
 - gold="Upheld", pred="Grievance upheld; dismissal vacated as void ab initio", description="Outcome" -> match=false ("adds substantive claims to atomic field")
+- gold="F-1079", pred="1079" -> match=false ("drops identifier prefix")
 - gold="US-2015/0374545-A1", pred="US-2015/0374645-A1" -> match=false ("different patent identifier")
 
 Keep `reason` concise (3 to 10 words). Return JSON matching the schema with one verdict per input `id`."""
