@@ -39,6 +39,7 @@ class Row(NamedTuple):
     arrays: dict[Address, dict[Hashable, "Row"]]
     key: tuple = ()
     raw: Leaves | None = None
+    address: Address = ()
 
     def is_object(self) -> bool:
         """True if the element is an object (has named children), not a plain value or an array. Only
@@ -63,7 +64,7 @@ class Row(NamedTuple):
         arrays = {array_path: {i: cls.at(sub, address + array_path + ((INDEX, i),), ordered)
                                for i, sub in rows.items()}
                   for array_path, rows in grouped.items()}
-        return cls(named, arrays, _content_key(named, arrays), raw)
+        return cls(named, arrays, _content_key(named, arrays), raw, address)
 
 
 def _raw(row: Row) -> Leaves:
@@ -622,6 +623,87 @@ def add(*stages: Stage) -> Stage:
             out = (out + stage(pred_rows, gold_rows, support, inexact).tocsr()).tocsr()
         out.eliminate_zeros()
         return out
+
+    return _stage
+
+
+def top_k(k: int) -> Stage:
+    """Prunes the previous stage's sparse weight matrix to symmetric top-`k` edges per row and column."""
+    if k < 1:
+        raise ValueError(f"k must be at least 1, got {k!r}")
+
+    def _stage(pred_rows: Sequence[Row], gold_rows: Sequence[Row],
+               support: sp.csr_matrix | None, inexact: list[int]) -> sp.csr_matrix:
+        if support is None:
+            raise ValueError("top_k(k) prunes a previous stage's weight matrix; put a scoring stage before it")
+        W = support.tocsr()
+        n, m = W.shape
+        cap = max(2 * k, k + 16)
+        pruned = False
+        rs: list[np.ndarray] = []
+        cs: list[np.ndarray] = []
+        vs: list[np.ndarray] = []
+
+        def take(indptr: np.ndarray, indices: np.ndarray, data: np.ndarray, count: int, transpose: bool) -> None:
+            nonlocal pruned
+            for i in range(count):
+                s, e = indptr[i], indptr[i + 1]
+                if s == e:
+                    continue
+                vals, cols = data[s:e], indices[s:e]
+                keep = vals > 0.0
+                vals, cols = vals[keep], cols[keep]
+                if len(vals) == 0:
+                    continue
+                if len(vals) > k:
+                    order = np.argsort(-vals, kind="mergesort")
+                    thresh = float(vals[order[k - 1]])
+                    ties = np.flatnonzero(vals >= thresh - 1e-12)
+                    picked = ties if len(ties) <= cap else order[:k]
+                    if len(picked) < len(vals):
+                        pruned = True
+                    cols, vals = cols[picked], vals[picked]
+                row_arr = np.full(len(cols), i, dtype=np.int32)
+                col_arr = cols.astype(np.int32)
+                rs.append(col_arr if transpose else row_arr)
+                cs.append(row_arr if transpose else col_arr)
+                vs.append(vals.astype(np.float64))
+
+        take(W.indptr, W.indices, W.data, n, transpose=False)
+        Wc = W.tocsc()
+        take(Wc.indptr, Wc.indices, Wc.data, m, transpose=True)
+        if pruned:
+            inexact.append(max(n, m))
+        if not rs:
+            return sp.csr_matrix((n, m), dtype=np.float64)
+        return _csr_from_max(n, m, np.concatenate(rs), np.concatenate(cs), np.concatenate(vs))
+
+    return _stage
+
+
+def score_edges(
+    fn: Callable[[Sequence[Row], Sequence[Row], np.ndarray, np.ndarray], Sequence[float]],
+) -> Stage:
+    """Scores the candidate `(i, j)` edges in `support` via `fn(pred_rows, gold_rows, rows, cols)`."""
+    def _stage(pred_rows: Sequence[Row], gold_rows: Sequence[Row],
+               support: sp.csr_matrix | None, inexact: list[int]) -> sp.csr_matrix:
+        n, m = len(pred_rows), len(gold_rows)
+        if support is None:
+            rs = np.repeat(np.arange(n, dtype=np.int32), m)
+            cs = np.tile(np.arange(m, dtype=np.int32), n)
+        else:
+            rs, cs = _support_coords(support)
+        if len(rs) == 0:
+            return sp.csr_matrix((n, m), dtype=np.float64)
+        vals = np.asarray(fn(pred_rows, gold_rows, rs, cs), dtype=np.float64)
+        if len(vals) != len(rs):
+            raise ValueError(f"score_edges fn returned {len(vals)} weights for {len(rs)} edges")
+        if not np.all(np.isfinite(vals)):
+            raise ValueError("score_edges fn returned NaN or Inf weights")
+        keep = vals > 0.0
+        W = sp.csr_matrix((vals[keep], (rs[keep], cs[keep])), shape=(n, m), dtype=np.float64)
+        W.eliminate_zeros()
+        return W
 
     return _stage
 

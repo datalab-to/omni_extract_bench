@@ -12,6 +12,7 @@ the rest is the comparison, on its own."""
 from __future__ import annotations
 
 import collections
+import concurrent.futures
 import dataclasses
 import functools
 import json
@@ -241,6 +242,21 @@ Worked examples:
 - gold="Upheld", pred="Grievance upheld; dismissal vacated as void ab initio", description="Outcome" -> match=false ("adds substantive claims to atomic field")
 - gold="F-1079", pred="1079" -> match=false ("drops identifier prefix")
 - gold="US-2015/0374545-A1", pred="US-2015/0374645-A1" -> match=false ("different patent identifier")
+
+Keep `reason` concise (3 to 10 words). Return JSON matching the schema with one verdict per input `id`."""
+
+DEFAULT_ROW_RUBRIC = """\
+You are aligning extracted table rows against ground truth rows from the same document. For each item, \
+decide whether `pred_row` and `gold_row` refer to the SAME underlying record, entity, line item, or entry \
+in the source document.
+
+Rules:
+- Return `match: true` when both rows clearly represent the same underlying record (same person, company, \
+line item, product, or event), even if some fields contain OCR typos, abbreviations, formatting differences, \
+paraphrases, or one or two misread/omitted fields.
+- Return `match: false` when they represent different records or entities (for example different names, \
+different account/invoice/part numbers, or different items), even if they share boilerplate columns such as \
+currency, country, status, or category.
 
 Keep `reason` concise (3 to 10 words). Return JSON matching the schema with one verdict per input `id`."""
 
@@ -532,6 +548,86 @@ def _ask_embedder(embed_adapter: RowEmbedder, timeout: float,
     return _embed
 
 
+def _leaf_edge_scorer(matcher: matchers.Matcher, schema_nodes: dict[documents.Address, dict[str, Any]]):
+    """Option A: prices candidate `(i, j)` edges by exact + LLM matching leaf count, sharing `matcher`'s cache."""
+    def _score(pred_rows: Sequence[pairing.Row], gold_rows: Sequence[pairing.Row],
+               rs, cs) -> list[float]:
+        leaf_pairs: list[matchers.LeafPair] = []
+        edge_pos: list[int] = []
+        counts = [0.0] * len(rs)
+        scale = 1 + sum(pairing._leaf_count(r) for r in pred_rows)
+        for k, (i, j) in enumerate(zip(rs.tolist(), cs.tolist(), strict=True)):
+            pr, gr = pairing._raw(pred_rows[i]), pairing._raw(gold_rows[j])
+            small, big = (pr, gr) if len(pr) <= len(gr) else (gr, pr)
+            for a in small:
+                if a not in big:
+                    continue
+                full = pred_rows[i].address + a
+                nk = documents.node_key(full)
+                leaf_pairs.append(matchers.LeafPair(
+                    full, pr[a], gr[a],
+                    schema_nodes.get(nk, matchers.EMPTY_SCHEMA),
+                    documents.descriptions(full, schema_nodes),
+                ))
+                edge_pos.append(k)
+            for path in set(pred_rows[i].arrays) & set(gold_rows[j].arrays):
+                for _a, _b, mt, _sh in pairing._best_pairing(pred_rows[i].arrays[path], gold_rows[j].arrays[path], scale):
+                    counts[k] += float(mt)
+        if leaf_pairs:
+            for k, dec in zip(edge_pos, matchers.run(matcher, leaf_pairs), strict=True):
+                if dec.ok:
+                    counts[k] += 1.0
+        return counts
+
+    return _score
+
+
+def _row_edge_scorer(row_judge: adapter.Adapter, timeout: float, batch_size: int, batch_workers: int,
+                     costs: list[adapter.Cost]):
+    """Option B: asks a row-level LLM judge whether each candidate `(pred_row, gold_row)` is the same record."""
+    def _ask_chunk(chunk: Sequence[tuple[str, str]]) -> list[bool]:
+        items = [{"id": idx, "pred_row": p, "gold_row": g} for idx, (p, g) in enumerate(chunk)]
+        rec = scorer.ask(row_judge, items, timeout=timeout)
+        costs.append(_cost_from_record(rec))
+        out = rec["output"]
+        if (not isinstance(out, list) or len(out) != len(chunk)
+                or not all(isinstance(x, dict) and isinstance(x.get("match"), bool) for x in out)):
+            raise errors.Unscored(f"row judge {row_judge.name} returned malformed output for batch of {len(chunk)}")
+        return [x["match"] for x in out]
+
+    def _score(pred_rows: Sequence[pairing.Row], gold_rows: Sequence[pairing.Row],
+               rs, cs) -> list[float]:
+        p_txt = [pairing.serialize_row(r) for r in pred_rows]
+        g_txt = [pairing.serialize_row(r) for r in gold_rows]
+        uniq: list[tuple[str, str]] = []
+        u_idx: dict[tuple[str, str], int] = {}
+        edge_uid: list[int] = []
+        for i, j in zip(rs.tolist(), cs.tolist(), strict=True):
+            pair = (p_txt[i], g_txt[j])
+            u = u_idx.get(pair)
+            if u is None:
+                u = u_idx[pair] = len(uniq)
+                uniq.append(pair)
+            edge_uid.append(u)
+        chunks = [uniq[s:s + batch_size] for s in range(0, len(uniq), batch_size)]
+        if len(chunks) == 1 or batch_workers <= 1:
+            verdicts = [ok for ch in chunks for ok in _ask_chunk(ch)]
+        else:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(batch_workers, len(chunks))) as pool:
+                verdicts = [ok for res in pool.map(_ask_chunk, chunks) for ok in res]
+        out_w: list[float] = []
+        for (i, j), uid in zip(zip(rs.tolist(), cs.tolist(), strict=True), edge_uid, strict=True):
+            if not verdicts[uid]:
+                out_w.append(0.0)
+                continue
+            pn, gn = pred_rows[i].named, gold_rows[j].named
+            exact_hits = sum(1 for a, v in pn.items() if gn.get(a) == v)
+            out_w.append(1.0 + float(exact_hits))
+        return out_w
+
+    return _score
+
+
 @dataclasses.dataclass(frozen=True)
 class LLMMatching(FieldMatching):
     """Field matching with an LLM binary leaf judge (via `omni_bench_core.scorer.ask`) and a hybrid exact +
@@ -541,10 +637,12 @@ class LLMMatching(FieldMatching):
       schema `description` is the source of truth), or pass a custom `adapter.Adapter` via `judge=...`;
     - Exact canonical matches (`values.canon_key`) short-circuit before calling the LLM;
     - Identical rows are peeled in `O(N + M)` before calling the embedder;
-    - `align='embed'` (default) aligns remaining rows via `exact_weights + top_k_embed` (`O(N + M)` embed
-      calls, zero LLM calls during alignment), then judges non-exact aligned leaves with the LLM and un-pairs
-      any unordered row where every leaf failed; and
-    - `align='exact'` keeps canonical row alignment and uses the LLM judge on aligned leaves only."""
+    - `align='embed'` (default): `exact_weights + top_k_embed` -> Hungarian -> LLM leaf judge;
+    - `align='embed_leaf'`: `exact_weights + top_k_embed` -> `top_k(refine_k)` -> leaf LLM scores candidate
+      edges (sharing a per-document cache with final leaf scoring) -> exact integer Hungarian;
+    - `align='embed_row'`: `exact_weights + top_k_embed` -> `top_k(refine_k)` -> row LLM (`row_rubric`)
+      decides same-row pairs -> exact integer Hungarian -> LLM leaf judge; and
+    - `align='exact'`: canonical row alignment -> LLM leaf judge."""
 
     name: ClassVar[str] = "llm_matching"
     pool: ClassVar[str] = "thread"
@@ -553,10 +651,12 @@ class LLMMatching(FieldMatching):
 
     model: str = DEFAULT_LLM_MODEL
     rubric: str = DEFAULT_RUBRIC
+    row_rubric: str = DEFAULT_ROW_RUBRIC
     base_url: str = DEFAULT_LLM_BASE_URL
     embed_model: str | None = DEFAULT_EMBED_MODEL
     align: str = "embed"
     top_k: int = 15
+    refine_k: int = 3
     embed_threshold: float = 0.55
     leaf_batch_size: int = 20
     batch_workers: int = 4
@@ -565,12 +665,14 @@ class LLMMatching(FieldMatching):
     judge: adapter.Adapter | None = None
 
     def __post_init__(self) -> None:
-        if self.align not in ("embed", "exact"):
-            raise ValueError(f"align must be 'embed' or 'exact', got {self.align!r}")
-        if self.align == "embed" and not self.embed_model:
-            raise ValueError("align='embed' requires embed_model; pass embed_model or use align='exact'")
+        if self.align not in ("embed", "embed_leaf", "embed_row", "exact"):
+            raise ValueError(f"align must be 'embed', 'embed_leaf', 'embed_row', or 'exact', got {self.align!r}")
+        if self.align != "exact" and not self.embed_model:
+            raise ValueError(f"align={self.align!r} requires embed_model; pass embed_model or use align='exact'")
         if self.top_k < 1:
             raise ValueError(f"top_k must be at least 1, got {self.top_k!r}")
+        if self.refine_k < 1:
+            raise ValueError(f"refine_k must be at least 1, got {self.refine_k!r}")
         if not 0.0 <= self.embed_threshold <= 1.0:
             raise ValueError(f"embed_threshold must be in [0, 1], got {self.embed_threshold!r}")
         if self.leaf_batch_size < 1:
@@ -589,26 +691,41 @@ class LLMMatching(FieldMatching):
             reasoning_effort=self.reasoning_effort,
         )
 
+    def row_judge_adapter(self) -> adapter.Adapter:
+        """The row-level judge adapter used by `align='embed_row'`."""
+        return LLMJudge(
+            model=self.model,
+            rubric=self.row_rubric,
+            base_url=self.base_url,
+            reasoning_effort=self.reasoning_effort,
+        )
+
     def embedder_adapter(self) -> RowEmbedder:
         assert self.embed_model is not None
         return RowEmbedder(model=self.embed_model, base_url=self.base_url)
 
     def _check_keys(self) -> None:
         missing = list(self.judge_adapter().missing_keys())
-        if self.align == "embed":
+        if self.align != "exact":
             missing += [k for k in self.embedder_adapter().missing_keys() if k not in missing]
+        if self.align == "embed_row":
+            missing += [k for k in self.row_judge_adapter().missing_keys() if k not in missing]
         if missing:
             raise PermissionError(f"{self.name} requires {', '.join(missing)} in the environment")
 
-    def matcher(self, *, _costs: list[adapter.Cost] | None = None) -> matchers.Matcher:
+    def matcher(self, *, _costs: list[adapter.Cost] | None = None,
+                _cache: dict | None = None) -> matchers.Matcher:
         costs = _costs if _costs is not None else []
         ask = _ask_judge(self.judge_adapter(), self.timeout, costs)
         return matchers.any_of(
             matchers.exact,
-            matchers.dedup(matchers.batched(ask, self.leaf_batch_size, max_workers=self.batch_workers)),
+            matchers.dedup(matchers.batched(ask, self.leaf_batch_size, max_workers=self.batch_workers), cache=_cache),
         )
 
-    def aligner(self, *, _costs: list[adapter.Cost] | None = None) -> pairing.Pairer:
+    def aligner(self, *, _costs: list[adapter.Cost] | None = None,
+                _judge_costs: list[adapter.Cost] | None = None,
+                _cache: dict | None = None,
+                _schema_nodes: dict[documents.Address, dict[str, Any]] | None = None) -> pairing.Pairer:
         if self.align == "exact":
             return pairing.pair_exact
         costs = _costs if _costs is not None else []
@@ -617,17 +734,37 @@ class LLMMatching(FieldMatching):
             pairing.exact_weights,
             pairing.top_k_embed(embed_fn, k=self.top_k, threshold=self.embed_threshold),
         )
-        return pairing.pair_pipeline(hybrid)
+        if self.align == "embed":
+            return pairing.pair_pipeline(hybrid)
+        if self.align == "embed_leaf":
+            m = self.matcher(_costs=_judge_costs, _cache=_cache)
+            return pairing.pair_pipeline(
+                hybrid,
+                pairing.top_k(self.refine_k),
+                pairing.score_edges(_leaf_edge_scorer(m, _schema_nodes or {})),
+            )
+        j_costs = _judge_costs if _judge_costs is not None else []
+        return pairing.pair_pipeline(
+            hybrid,
+            pairing.top_k(self.refine_k),
+            pairing.score_edges(_row_edge_scorer(
+                self.row_judge_adapter(), self.timeout, self.leaf_batch_size, self.batch_workers, j_costs,
+            )),
+        )
 
     def score_document(self, pred: dict[str, Any] | None, gold_doc: dict[str, Any], schema: dict[str, Any],
                        *, order_matters: bool | Iterable[str] = (), verdicts: bool = False) -> dict[str, Any]:
         self._check_keys()
         judge_costs: list[adapter.Cost] = []
         embed_costs: list[adapter.Cost] = []
+        doc_cache: dict = {}
+        schema_nodes = (documents.schema_map(documents.resolve_refs(schema))
+                        if self.align == "embed_leaf" and isinstance(schema, dict) else {})
         got = compare.score(
             pred, gold_doc, schema, order_matters=order_matters, verdicts=verdicts,
-            matcher=self.matcher(_costs=judge_costs),
-            aligner=self.aligner(_costs=embed_costs),
+            matcher=self.matcher(_costs=judge_costs, _cache=doc_cache),
+            aligner=self.aligner(_costs=embed_costs, _judge_costs=judge_costs,
+                                 _cache=doc_cache, _schema_nodes=schema_nodes),
         )
         return {**got, **_cost_fields(judge_costs, embed_costs)}
 
