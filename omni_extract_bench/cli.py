@@ -141,6 +141,7 @@ def scorers() -> dict[str, type]:
     return {
         field_matching.FieldMatching.name: field_matching.FieldMatching,
         field_matching.FuzzyMatching.name: field_matching.FuzzyMatching,
+        field_matching.LLMMatching.name: field_matching.LLMMatching,
     }
 
 
@@ -238,8 +239,12 @@ def cmd_score(args) -> int:
     order = True if args.order_matters == [] else tuple(args.order_matters or ())
     chosen = build_scorers([args.scorer], args.scorer_options)[0]
     kw: dict[str, Any] = {}
-    if isinstance(chosen, field_matching.FuzzyMatching):
-        kw = {"matcher": chosen.matcher(), "aligner": chosen.aligner()}
+    if isinstance(chosen, (field_matching.FuzzyMatching, field_matching.LLMMatching)):
+        doc_cache: dict = {}
+        if isinstance(chosen, field_matching.LLMMatching):
+            kw = {"matcher": chosen.matcher(cache=doc_cache), "aligner": chosen.aligner(cache=doc_cache)}
+        else:
+            kw = {"matcher": chosen.matcher(), "aligner": chosen.aligner()}
     result = field_matching.score(pred, gold, schema, order_matters=order, verdicts=args.details, **kw)
     if args.details:
         result["verdicts"] = [v._asdict() for v in result["verdicts"]]
@@ -365,7 +370,7 @@ def parser() -> argparse.ArgumentParser:
     g.add_argument("--manifest", default=None, help="a manifest inside the dataset (default: the run's own, else "
                                                      "manifest.parquet)")
     g.add_argument("--scorer", nargs="+", default=None, metavar="NAME",
-                   help="scorers to grade with (default: field_matching; also: fuzzy_matching)")
+                   help="scorers to grade with (default: field_matching; also: fuzzy_matching, llm_matching)")
     g.add_argument("--scorer-options", default=None, metavar="JSON",
                    help="options for --scorer, inline JSON or a file, e.g. '{\"threshold\": 0.85}'")
     g.add_argument("--no-details", action="store_true", help="don't write each document's per-address breakdown")
@@ -380,7 +385,7 @@ def parser() -> argparse.ArgumentParser:
     sg.add_argument("--gt", help=argparse.SUPPRESS)
     s.add_argument("--schema", required=True, help="the JSON Schema the prediction was generated against")
     s.add_argument("--scorer", default="field_matching", metavar="NAME",
-                   help="scorer to use (default: field_matching; also: fuzzy_matching)")
+                   help="scorer to use (default: field_matching; also: fuzzy_matching, llm_matching)")
     s.add_argument("--scorer-options", default=None, metavar="JSON",
                    help="options for --scorer, inline JSON or a file, e.g. '{\"threshold\": 0.85}'")
     s.add_argument("--details", action="store_true", help="include the breakdown: one verdict per address")

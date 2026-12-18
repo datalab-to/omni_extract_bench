@@ -682,6 +682,201 @@ def test_fuzzy_matching_protects_dates_numbers_and_ids_by_default():
             FuzzyMatching(threshold=0.85, metric="token_sort_ratio")
 
 
+def test_fuzzy_matching_blocks_alphanumeric_codes_changed_digits_and_short_words():
+    from omni_extract_bench.scorers.field_matching import FuzzyMatching, Gold
+
+    schema = {"type": "object", "properties": {
+        "patent": {"type": "string"},
+        "vin": {"type": "string"},
+        "vin_letter": {"type": "string"},
+        "gstin": {"type": "string"},
+        "invoice": {"type": "string"},
+        "code": {"type": "string"},
+        "short_word": {"type": "string"},
+        "temp": {"type": "string"},
+        "dosage": {"type": "string"},
+        "frac": {"type": "string"},
+        "timestamp": {"type": "string"},
+        "coord": {"type": "string"},
+        "prose": {"type": "string"},
+    }}
+    gold = {
+        "patent": "US-2015/0374545-A1",
+        "vin": "NMTBE3JE40R226401",
+        "vin_letter": "VF32MKFT0CY025741",
+        "gstin": "27AAHCC1775A1ZX",
+        "invoice": "FC-0001-19416513",
+        "code": "450GRUNBER",
+        "short_word": "Backing",
+        "temp": "Annealing (1200 °C, 24 h)",
+        "dosage": "UROCIT-K 5",
+        "frac": "Dose 0.05 mg daily",
+        "timestamp": "07/02/25 9:53 AM",
+        "coord": "19° 03.485' S",
+        "prose": "Maintain a safe work environment",
+    }
+    pred = {
+        "patent": "US-2015/0374645-A1",       # bad: different patent
+        "vin": "NMTBE3JE40R226601",           # bad: different VIN
+        "vin_letter": "VF32MKRTOCY025741",    # bad: 0->O & F->R in VIN
+        "gstin": "27AAHCC1775A12X",           # bad: different GSTIN
+        "invoice": "FC-0001-19416613",        # bad: different invoice ID
+        "code": "450GRUNBEF",                 # bad: single-token code
+        "short_word": "Packing",              # bad: 7-char word
+        "temp": "Annealing (1100 °C, 2 h, Ar)",  # bad: wrong numbers
+        "dosage": "UROCIT-K",                 # bad: dropped number
+        "frac": "Dose 0.5 mg daily",          # bad: 0.05 != 0.5
+        "timestamp": "07/02/25 9:54 AM",      # bad: wrong minute
+        "coord": "19° 3.485' S",              # good: leading zero on integer part
+        "prose": "Maintain safe work environment",  # good: minor prose wording
+    }
+    fm = FuzzyMatching(threshold=0.85, metric="ratio")
+    s = fm.score(pred, Gold(gold, schema))
+    by_addr = {documents.show(v["address"]): v["result"] for v in s.details}
+    for k in ("patent", "vin", "vin_letter", "gstin", "invoice", "code", "short_word",
+              "temp", "dosage", "frac", "timestamp"):
+        assert by_addr[k] == "misread", f"expected {k} to stay misread, got {by_addr[k]}"
+    assert by_addr["coord"] == "matched"
+    assert by_addr["prose"] == "matched"
+
+
+# --- add stage + LLMMatching (mocked OpenRouter client) ------------------------
+
+
+def test_add_stage_breaks_constant_column_ties_with_vector_similarity():
+    schema = {"properties": {"lines": {"type": "array", "items": {"properties": {
+        "currency": {"type": "string"},
+        "issuer": {"type": "string"},
+    }}}}}
+    gold = {"lines": [
+        {"currency": "USD", "issuer": "International Business Machines"},
+        {"currency": "USD", "issuer": "Alphabet Incorporated"},
+    ]}
+    pred = {"lines": [
+        {"currency": "USD", "issuer": "Google / Alphabet"},
+        {"currency": "USD", "issuer": "IBM"},
+    ]}
+
+    def fake_embed(texts):
+        return np.array([
+            [1.0, 0.0] if ("IBM" in t or "International Business" in t) else [0.0, 1.0]
+            for t in texts
+        ], dtype=np.float32)
+
+    aligner = pair_pipeline(
+        pairing.add(pairing.exact_weights, pairing.top_k_embed(fake_embed, k=5, threshold=0.5)),
+        min_weight=0.5,
+    )
+    want = {("IBM", "International Business Machines"), ("Google / Alphabet", "Alphabet Incorporated")}
+    matcher = matchers.any_of(matchers.exact, lambda ps: [(p.pred, p.gold) in want for p in ps])
+    res = score(pred, gold, schema, matcher=matcher, aligner=aligner)
+    assert res["matched_rows"] == 2
+    assert res["accuracy"] == 1.0
+
+
+def test_llm_matching_verdict_parser_and_mocked_end_to_end(monkeypatch):
+    import json
+    from types import SimpleNamespace
+    from omni_bench_core import errors
+    from omni_extract_bench.scorers.field_matching import Gold, LLMMatching
+    from omni_extract_bench.scorers.field_matching import field_matching as fm_mod
+
+    # 1. Verdict JSON parser validation
+    parsed = fm_mod._parse_verdicts_json(
+        json.dumps({"verdicts": [{"id": 1, "match": False, "reason": "different entity"},
+                                 {"id": 0, "match": True, "reason": "standard abbreviation"}]}),
+        2,
+    )
+    assert parsed == [Decision(True, "standard abbreviation"), Decision(False, "different entity")]
+    with pytest.raises(ValueError, match="omitted"):
+        fm_mod._parse_verdicts_json(json.dumps({"verdicts": [{"id": 0, "match": True, "reason": "ok"}]}), 2)
+    with pytest.raises(ValueError, match="boolean"):
+        fm_mod._parse_verdicts_json(json.dumps({"verdicts": [{"id": 0, "match": "yes", "reason": "ok"}]}), 1)
+
+    # 2. End-to-end mocked OpenRouter client (embeddings + chat completions)
+    embed_batches: list[list[str]] = []
+    judge_payloads: list[list[dict]] = []
+
+    class FakeClient:
+        class embeddings:
+            @staticmethod
+            def create(*, model, input, timeout):
+                embed_batches.append(list(input))
+                data = []
+                for idx, txt in enumerate(input):
+                    vec = [1.0, 0.0] if ("IBM" in txt or "International" in txt) else [0.0, 1.0]
+                    data.append(SimpleNamespace(index=idx, embedding=vec))
+                return SimpleNamespace(data=data)
+
+        class chat:
+            class completions:
+                @staticmethod
+                def create(**req):
+                    items = json.loads(req["messages"][1]["content"])
+                    judge_payloads.append(items)
+                    verdicts = []
+                    for it in items:
+                        ok = ("IBM" in str(it["pred"]) and "International" in str(it["gold"])) or (
+                            "Alphabet" in str(it["pred"]) and "Alphabet" in str(it["gold"])
+                        )
+                        verdicts.append({"id": it["id"], "match": ok, "reason": "same" if ok else "diff"})
+                    return SimpleNamespace(choices=[SimpleNamespace(
+                        message=SimpleNamespace(content=json.dumps({"verdicts": verdicts}))
+                    )])
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-test-fake")
+    monkeypatch.setattr(fm_mod, "_openai_client", lambda base_url, timeout: FakeClient())
+    fm_mod._EMBED_CACHE.clear()
+
+    schema = {"type": "object", "properties": {"holdings": {"type": "array", "items": {"type": "object", "properties": {
+        "currency": {"type": "string"},
+        "issuer": {"type": "string", "description": "Legal company name"},
+    }}}}}
+    gold = {"holdings": [
+        {"currency": "USD", "issuer": "Exact Co"},
+        {"currency": "USD", "issuer": "International Business Machines"},
+        {"currency": "USD", "issuer": "Alphabet Inc"},
+    ]}
+    pred = {"holdings": [
+        {"currency": "USD", "issuer": "Google / Alphabet"},
+        {"currency": "USD", "issuer": "Exact Co"},
+        {"currency": "USD", "issuer": "IBM"},
+    ]}
+
+    lm = LLMMatching(model="openai/gpt-6-luna", align="embed", batch_size=10, batch_workers=2)
+    got = lm.score(pred, Gold(gold, schema))
+    assert got.result["accuracy"] == 1.0
+    assert got.result["matched_rows"] == 3
+    # Exact Co was peeled before embedding (only 2 pred + 2 gold non-identical rows embedded).
+    assert sum(len(b) for b in embed_batches) == 4
+    # Exact leaves (Exact Co + 3x USD) skipped LLM; only the 2 non-exact issuers hit LLM with description!
+    sent_items = [it for batch in judge_payloads for it in batch]
+    assert len(sent_items) == 2
+    assert all(it["description"] == "Legal company name" for it in sent_items)
+
+    # 3. Missing key fails loudly with PermissionError
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    with pytest.raises(PermissionError, match="OPENROUTER_API_KEY"):
+        lm.score(pred, Gold(gold, schema))
+
+    # 4. Exhausted transient errors raise errors.Unscored so omni-bench-core can resume
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-test-fake")
+
+    class FailingClient(FakeClient):
+        class chat:
+            class completions:
+                @staticmethod
+                def create(**req):
+                    raise TimeoutError("rate limited")
+
+    monkeypatch.setattr(fm_mod, "_openai_client", lambda base_url, timeout: FailingClient())
+    lm_fail = LLMMatching(model="openai/gpt-6-luna", align="exact", attempts=1)
+    with pytest.raises(errors.Unscored, match="failed after 1 attempts"):
+        lm_fail.score({"holdings": [{"currency": "USD", "issuer": "IBM"}]},
+                      Gold({"holdings": [{"currency": "USD", "issuer": "International Business Machines"}]}, schema))
+
+
 def test_oeb_score_and_grade_with_fuzzy_matching_cli(tmp_path, capsys):
     import json
     import pyarrow as pa

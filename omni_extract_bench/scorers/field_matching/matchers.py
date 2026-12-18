@@ -16,6 +16,7 @@ from __future__ import annotations
 import concurrent.futures
 import dataclasses
 import difflib
+import re
 import threading
 from collections.abc import Callable, Hashable, Mapping, Sequence
 from decimal import Decimal, InvalidOperation
@@ -28,6 +29,7 @@ from . import documents, recognise, values
 from .documents import Address
 
 EMPTY_SCHEMA: Mapping[str, Any] = MappingProxyType({})
+_NUM_RUN = re.compile(r"\d+(?:\.\d+)?")
 
 
 class LeafPair(NamedTuple):
@@ -147,10 +149,31 @@ def numeric(*, rtol: float = 0.0, atol: float = 0.0) -> Matcher:
     return _Numeric(rtol=rtol, atol=atol)
 
 
+def digit_runs(s: str) -> tuple[str, ...]:
+    """Every numeric run in `s`, with leading integer zeros and trailing fractional zeros folded so
+    `19° 03.485' S` matches `19° 3.485' S` while `0.05` stays distinct from `0.5` and `1200 °C` from `1100 °C`."""
+    out: list[str] = []
+    for raw in _NUM_RUN.findall(s):
+        whole, dot, frac = raw.partition(".")
+        whole = whole.lstrip("0") or "0"
+        if dot:
+            frac = frac.rstrip("0")
+            out.append(f"{whole}.{frac}" if frac else whole)
+        else:
+            out.append(whole)
+    return tuple(out)
+
+
 def is_text(v: Any) -> bool:
-    """True when `v` is free-form text (contains a letter and isn't a recognised number, date, or time)
-    that is safe to fuzzy-match by string similarity."""
+    """True when `v` is free-form text safe to fuzzy-match by string similarity.
+
+    Excludes non-strings, strings with no letters, recognised numbers/dates/times, and single-token
+    alphanumeric codes (no whitespace, mixing letters and digits, such as VINs, patent numbers, GSTINs,
+    invoice IDs, or part codes)."""
     if not isinstance(v, str) or not any(c.isalpha() for c in v):
+        return False
+    stripped = v.strip()
+    if any(c.isdigit() for c in stripped) and not any(c.isspace() for c in stripped):
         return False
     return recognise._asdecimal(v) is None and not recognise._asdate(v) and not recognise._astime(v)
 
@@ -169,6 +192,8 @@ class _Fuzzy:
     score_fn: Callable[[str, str], float] | None = None
     normalize: Callable[[Any], str] | None = None
     text_only: bool = False
+    same_digits: bool = False
+    min_length: int = 0
 
     def __call__(self, pairs: Sequence[LeafPair]) -> list[Decision]:
         sim = self.score_fn or _default_sim
@@ -178,7 +203,14 @@ class _Fuzzy:
             if self.text_only and not (is_text(p.pred) and is_text(p.gold)):
                 out.append(Decision(False))
                 continue
-            s = float(sim(norm(p.pred), norm(p.gold)))
+            a, b = norm(p.pred), norm(p.gold)
+            if self.min_length and min(len(a), len(b)) < self.min_length:
+                out.append(Decision(False))
+                continue
+            if self.same_digits and digit_runs(a) != digit_runs(b):
+                out.append(Decision(False))
+                continue
+            s = float(sim(a, b))
             out.append(Decision(s >= self.threshold, f"sim={s:.3f}"))
         return out
 
@@ -186,13 +218,19 @@ class _Fuzzy:
 def fuzzy(threshold: float = 0.85, *,
           score_fn: Callable[[str, str], float] | None = None,
           normalize: Callable[[Any], str] | None = None,
-          text_only: bool = False) -> Matcher:
+          text_only: bool = False,
+          same_digits: bool = False,
+          min_length: int = 0) -> Matcher:
     """String similarity snapped to binary at `threshold` in `[0, 1]`.
 
     Defaults to stdlib `difflib.SequenceMatcher.ratio` over lowercased whitespace-collapsed text; pass
-    a faster `score_fn` (for example `lambda a, b: rapidfuzz.fuzz.ratio(a, b) / 100.0`) for speed. With
-    `text_only=True`, numbers, dates, times, and digit-only identifiers return `False` so they stay exact
-    under `any_of(exact, fuzzy(..., text_only=True))`.
+    a faster `score_fn` (for example `lambda a, b: rapidfuzz.fuzz.ratio(a, b) / 100.0`) for speed.
+
+    Optional precision guards for structured extraction:
+    - `text_only=True`: numbers, dates, times, and single-token alphanumeric codes return `False`;
+    - `same_digits=True`: embedded numeric runs (`digit_runs`) must agree on both sides; and
+    - `min_length`: normalised strings shorter than `min_length` return `False` so 1-char edits on short
+      words (like `Backing` vs `Packing`) stay exact.
 
     >>> m = fuzzy(0.8)
     >>> [bool(d) for d in m([LeafPair((('k', 'n'),), 'Acme Corp', 'Acme Corps'),
@@ -201,7 +239,10 @@ def fuzzy(threshold: float = 0.85, *,
     """
     if not 0.0 <= threshold <= 1.0:
         raise ValueError(f"threshold must be in [0, 1], got {threshold!r}")
-    return _Fuzzy(threshold=threshold, score_fn=score_fn, normalize=normalize, text_only=text_only)
+    if min_length < 0:
+        raise ValueError(f"min_length must be non-negative, got {min_length!r}")
+    return _Fuzzy(threshold=threshold, score_fn=score_fn, normalize=normalize,
+                  text_only=text_only, same_digits=same_digits, min_length=min_length)
 
 
 @dataclasses.dataclass(frozen=True)

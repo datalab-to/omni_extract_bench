@@ -512,6 +512,7 @@ def _csr_from_max(n: int, m: int, rows: np.ndarray, cols: np.ndarray, vals: np.n
 class _TopKEmbed:
     embed_fn: Callable[[Sequence[str]], np.ndarray]
     k: int = 20
+    threshold: float = 0.0
     serialize: Callable[[Row], str] = serialize_row
     batch_size: int | None = None
     prunes: bool = True
@@ -527,6 +528,9 @@ class _TopKEmbed:
         r1, c1, v1 = _topk_dense(ep, eg, self.k)
         c2, r2, v2 = _topk_dense(eg, ep, self.k)
         W = _csr_from_max(n, m, np.concatenate([r1, r2]), np.concatenate([c1, c2]), np.concatenate([v1, v2]))
+        if self.threshold > 0.0 and W.nnz:
+            W.data[W.data < self.threshold] = 0.0
+            W.eliminate_zeros()
         if support is not None:
             W = W.multiply(_support_mask(support)).tocsr()
             W.eliminate_zeros()
@@ -537,16 +541,19 @@ def top_k_embed(
     embed_fn: Callable[[Sequence[str]], np.ndarray],
     *,
     k: int = 20,
+    threshold: float = 0.0,
     serialize: Callable[[Row], str] = serialize_row,
     batch_size: int | None = None,
 ) -> Stage:
     """Symmetric top-K retrieval from dense row embeddings (`O(N + M)` embed calls), returning positive
-    cosine similarities as sparse weights. Sees nested arrays through `serialize`."""
+    cosine similarities (`>= threshold`) as sparse weights. Sees nested arrays through `serialize`."""
     if k < 1:
         raise ValueError(f"k must be at least 1, got {k!r}")
+    if not 0.0 <= threshold <= 1.0:
+        raise ValueError(f"threshold must be in [0, 1], got {threshold!r}")
     if batch_size is not None and batch_size < 1:
         raise ValueError(f"batch_size must be at least 1, got {batch_size!r}")
-    return _TopKEmbed(embed_fn=embed_fn, k=k, serialize=serialize, batch_size=batch_size)
+    return _TopKEmbed(embed_fn=embed_fn, k=k, threshold=threshold, serialize=serialize, batch_size=batch_size)
 
 
 def _topk_sparse_csr(W: sp.csr_matrix, k: int, min_val: float) -> sp.csr_matrix:
@@ -629,10 +636,36 @@ class _Union:
 
 
 def union(*stages: Stage) -> Stage:
-    """Element-wise maximum of multiple stages (e.g. `union(exact_weights, top_k_embed(embed, k=20))`)."""
+    """Element-wise maximum of multiple stages (e.g. `union(exact_weights, column_sim(...))`)."""
     if not stages:
         raise ValueError("union requires at least one stage")
     return _Union(tuple(stages))
+
+
+@dataclasses.dataclass(frozen=True)
+class _Add:
+    stages: tuple[Stage, ...]
+
+    @property
+    def prunes(self) -> bool:
+        return any(_prunes(s) for s in self.stages)
+
+    def __call__(self, pred_rows: Sequence[Row], gold_rows: Sequence[Row],
+                 support: sp.csr_matrix | None, ctx: AlignContext) -> sp.csr_matrix:
+        out = self.stages[0](pred_rows, gold_rows, support, ctx).tocsr()
+        for stage in self.stages[1:]:
+            out = (out + stage(pred_rows, gold_rows, support, ctx).tocsr()).tocsr()
+        out.eliminate_zeros()
+        return out
+
+
+def add(*stages: Stage) -> Stage:
+    """Element-wise sum of multiple stages (e.g. `add(exact_weights, top_k_embed(embed, k=15, threshold=0.5))`),
+    so exact column matches dominate while dense vector similarity breaks constant-column ties and rescues
+    zero-overlap paraphrased rows."""
+    if not stages:
+        raise ValueError("add requires at least one stage")
+    return _Add(tuple(stages))
 
 
 def _encode_unique(items: Sequence[tuple[int, Any]]) -> tuple[list[Any], np.ndarray, np.ndarray]:
