@@ -681,3 +681,33 @@ def test_row_embedder_truncation_batch_budget_and_http_400_retry(monkeypatch):
     call = RowEmbedder().call(["a" * 12_000, "   "], timeout=30.0)
     assert seen_lengths == [[4000, 1], [1500, 1]]
     assert len(call.raw) == 2
+
+
+def test_serialize_row_water_fills_budget_across_fields():
+    # One huge alphabetically-first column must not crowd out short identifying columns after it.
+    leaves = documents.flatten({"r": [{
+        "a_notes": "x" * 10_000,
+        "b_issuer": "Acme Corp",
+        "c_date": "2024-03-31",
+        "d_amount": 125.0,
+    }]})
+    row = pairing._extract_rows_at(leaves, ((documents.KEY, "r"),), frozenset())[0]
+    text = pairing.serialize_row(row, max_chars=200)
+    assert len(text) <= 200
+    assert "b_issuer: Acme Corp" in text
+    assert "c_date: 2024-03-31" in text
+    assert "d_amount: 125.0" in text
+    assert "a_notes: xxx" in text
+
+    # Four equally huge columns share the budget evenly.
+    leaves4 = documents.flatten({"r": [{f"k{i}": chr(65 + i) * 5000 for i in range(4)}]})
+    row4 = pairing._extract_rows_at(leaves4, ((documents.KEY, "r"),), frozenset())[0]
+    text4 = pairing.serialize_row(row4, max_chars=200)
+    assert len(text4) <= 200
+    for i in range(4):
+        assert f"k{i}: {chr(65 + i) * 10}" in text4
+
+    # Single huge column gets the full budget.
+    leaves1 = documents.flatten({"r": [{"body": "z" * 5000}]})
+    row1 = pairing._extract_rows_at(leaves1, ((documents.KEY, "r"),), frozenset())[0]
+    assert len(pairing.serialize_row(row1, max_chars=200)) == 200

@@ -289,9 +289,33 @@ def pair_exact(pred: dict[Hashable, Row], gold: dict[Hashable, Row]) -> tuple[li
     return [(i, j) for i, j, _, _ in pairs], inexact
 
 
-def serialize_row(row: Row) -> str:
-    """Deterministic text representation of a row for embeddings, independent of row position. Includes
-    nested array content.
+def _join_budgeted(parts: Sequence[str], max_chars: int | None, sep: str = " | ") -> str:
+    """Joins `parts` with `sep`, keeping total length within `max_chars` via water-filling so short fields
+    stay intact and long fields share the remaining budget equally."""
+    if not parts:
+        return ""
+    if max_chars is None:
+        return sep.join(parts)
+    budget = max(max_chars - len(sep) * (len(parts) - 1), len(parts))
+    if sum(len(p) for p in parts) <= budget:
+        return sep.join(parts)
+    # Water-fill shortest parts first so short identifying columns are never truncated by one huge prose field.
+    rem = budget
+    cap = budget
+    for left, length in enumerate(sorted(len(p) for p in parts)):
+        share = rem // (len(parts) - left)
+        if length <= share:
+            rem -= length
+        else:
+            cap = max(share, 1)
+            break
+    return sep.join(p[:cap] for p in parts)[:max_chars]
+
+
+def serialize_row(row: Row, *, max_chars: int | None = None) -> str:
+    """Deterministic text representation of a row for embeddings and tie-breaking, independent of row
+    position. Includes nested array content. When `max_chars` is given, water-fills the budget across fields
+    so one huge prose column cannot crowd out shorter identifying columns.
 
     >>> r = _extract_rows_at(flatten({"t": ["alpha"]}), ((KEY, "t"),), frozenset())[0]
     >>> serialize_row(r)
@@ -302,14 +326,16 @@ def serialize_row(row: Row) -> str:
     """
     raw = _raw(row)
     if not row.arrays and len(raw) == 1 and () in raw:
-        return str(raw[()])
+        s = str(raw[()])
+        return s if max_chars is None else s[:max_chars]
     parts: list[str] = []
     for a in sorted(raw, key=show):
         parts.append(str(raw[a]) if not a else f"{show(a)}: {raw[a]}")
     for path in sorted(row.arrays, key=show):
-        kids = sorted((r.key, serialize_row(r)) for r in row.arrays[path].values())
-        parts.append(f"{show(path)}: [{'; '.join(text for _, text in kids)}]")
-    return " | ".join(parts)
+        kids = sorted((r.key, serialize_row(r, max_chars=max_chars)) for r in row.arrays[path].values())
+        inner = _join_budgeted([text for _, text in kids], max_chars, sep="; ")
+        parts.append(f"{show(path)}: [{inner}]")
+    return _join_budgeted(parts, max_chars, sep=" | ")
 
 
 def peel_exact_rows(

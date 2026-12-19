@@ -648,7 +648,12 @@ class LLMMatching(FieldMatching):
         embed_fn = _ask_embedder(self.embedder_adapter(), self.timeout, costs)
         hybrid = pairing.add(
             pairing.exact_weights,
-            pairing.top_k_embed(embed_fn, k=self.top_k, threshold=self.embed_threshold),
+            pairing.top_k_embed(
+                embed_fn,
+                k=self.top_k,
+                threshold=self.embed_threshold,
+                serialize=lambda r: pairing.serialize_row(r, max_chars=_EMBED_MAX_CHARS),
+            ),
         )
         return pairing.pair_pipeline(hybrid)
 
