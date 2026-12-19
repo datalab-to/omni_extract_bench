@@ -274,13 +274,18 @@ def schema_map(schema: Any, prefix: Address = ()) -> dict[Address, dict]:
     if isinstance(schema, dict) and inner is not schema:
         outer = {k: v for k, v in schema.items() if k not in ("anyOf", "oneOf", "allOf")}
         merged = inner | outer
+        if isinstance(inner.get("properties"), dict) and isinstance(outer.get("properties"), dict):
+            merged["properties"] = inner["properties"] | outer["properties"]
     else:
         merged = inner
     props, item = merged.get("properties") or {}, merged.get("items")
     out: dict[Address, dict] = {prefix: merged} if prefix else {}
     for key, sub in props.items():
         out.update(schema_map(sub, prefix + ((KEY, key),)))
-    if item is not None:
+    if isinstance(item, list):
+        for sub in item:
+            out.update(schema_map(sub, prefix + ((INDEX, None),)))
+    elif item is not None:
         out.update(schema_map(item, prefix + ((INDEX, None),)))
     return out
 

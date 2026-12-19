@@ -195,6 +195,14 @@ def _named_overlap_csr(pred_rows: Sequence[Row], gold_rows: Sequence[Row],
     return matched_sp, shared_sp
 
 
+def _shared_nested_paths(pred_rows: Sequence[Row], gold_rows: Sequence[Row]):
+    """Non-empty nested array paths per row, and the paths present on both sides."""
+    deep_p = {i: {a for a, sub in r.arrays.items() if sub} for i, r in enumerate(pred_rows)}
+    deep_g = {j: {a for a, sub in r.arrays.items() if sub} for j, r in enumerate(gold_rows)}
+    shared = (set().union(*deep_p.values()) & set().union(*deep_g.values())) if deep_p and deep_g else set()
+    return deep_p, deep_g, shared
+
+
 def _pair_weights(pred: dict[Hashable, Row], gold: dict[Hashable, Row],
                   pi: list, gi: list, scale: int, inexact: list | None):
     """Every pair's weight at once, as two sparse matrix products, or None to price pairs one at a time.
@@ -206,15 +214,13 @@ def _pair_weights(pred: dict[Hashable, Row], gold: dict[Hashable, Row],
     n, m = len(pi), len(gi)
     if n * m < MIN_VECTOR_CELLS:
         return None
+    p_rows, g_rows = [pred[k] for k in pi], [gold[k] for k in gi]
     try:
-        matched_sp, shared_sp = _named_overlap_csr([pred[k] for k in pi], [gold[k] for k in gi],
-                                                   include_shared=True)
+        matched_sp, shared_sp = _named_overlap_csr(p_rows, g_rows, include_shared=True)
     except TypeError:
         return None
 
-    deep_p = {i: {a for a, sub in pred[k].arrays.items() if sub} for i, k in enumerate(pi)}
-    deep_g = {j: {a for a, sub in gold[k].arrays.items() if sub} for j, k in enumerate(gi)}
-    shared_paths = (set().union(*deep_p.values()) & set().union(*deep_g.values())) if deep_p and deep_g else set()
+    deep_p, deep_g, shared_paths = _shared_nested_paths(p_rows, g_rows)
 
     if n * m > MAX_VECTOR_CELLS:
         if shared_paths:
@@ -402,9 +408,7 @@ def exact_weights(pred_rows: Sequence[Row], gold_rows: Sequence[Row],
             mask.data[:] = 1.0
         W = W.multiply(mask).tocsr()
 
-    deep_p = {i: {a for a, sub in r.arrays.items() if sub} for i, r in enumerate(pred_rows)}
-    deep_g = {j: {a for a, sub in r.arrays.items() if sub} for j, r in enumerate(gold_rows)}
-    shared_paths = (set().union(*deep_p.values()) & set().union(*deep_g.values())) if deep_p and deep_g else set()
+    deep_p, deep_g, shared_paths = _shared_nested_paths(pred_rows, gold_rows)
     if shared_paths:
         scale = 1 + sum(_leaf_count(r) for r in pred_rows)
         if support is None:
@@ -613,20 +617,23 @@ def column_sim(
             u_p, pr_ids, pu_ids = _encode_unique(p_cols[a])
             u_g, gr_ids, gu_ids = _encode_unique(g_cols[a])
             S = sim_matrix_fn(u_p, u_g)
-            S_mat = (S.toarray().astype(np.float64, copy=True) if sp.issparse(S)
-                     else np.asarray(S, dtype=np.float64).copy())
+            S_mat = S.toarray().astype(np.float64, copy=False) if sp.issparse(S) else np.asarray(S, dtype=np.float64)
             if S_mat.shape != (len(u_p), len(u_g)):
                 raise ValueError(f"sim_matrix_fn returned shape {S_mat.shape}, expected {(len(u_p), len(u_g))}")
             if not np.all(np.isfinite(S_mat)):
                 raise ValueError("sim_matrix_fn returned NaN or Inf scores")
-            if skip_exact:
-                by_gc: dict[str, list[int]] = defaultdict(list)
-                for j, v in enumerate(u_g):
-                    by_gc[values.canon_key(v)].append(j)
-                for i, v in enumerate(u_p):
-                    if (ck := values.canon_key(v)) in by_gc:
-                        S_mat[i, by_gc[ck]] = 0.0
-            S_mat[S_mat <= 0.0] = 0.0
+            needs_neg_zero = bool((S_mat < 0.0).any())
+            if skip_exact or needs_neg_zero:
+                S_mat = S_mat.copy()
+                if skip_exact:
+                    by_gc: dict[str, list[int]] = defaultdict(list)
+                    for j, v in enumerate(u_g):
+                        by_gc[values.canon_key(v)].append(j)
+                    for i, v in enumerate(u_p):
+                        if (ck := values.canon_key(v)) in by_gc:
+                            S_mat[i, by_gc[ck]] = 0.0
+                if needs_neg_zero:
+                    S_mat[S_mat < 0.0] = 0.0
 
             if rs is None:
                 S_sp = sp.csr_matrix(S_mat)
