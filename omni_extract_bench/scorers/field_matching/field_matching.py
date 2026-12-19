@@ -598,10 +598,10 @@ class LLMMatching(FieldMatching):
     judge: adapter.Adapter | None = None
 
     def __post_init__(self) -> None:
-        if self.align not in ("embed", "exact"):
-            raise ValueError(f"align must be 'embed' or 'exact', got {self.align!r}")
-        if self.align == "embed" and not self.embed_model:
-            raise ValueError("align='embed' requires embed_model; pass embed_model or use align='exact'")
+        if self.align not in ("embed", "hybrid", "lexical", "exact"):
+            raise ValueError(f"align must be 'embed', 'hybrid', 'lexical', or 'exact', got {self.align!r}")
+        if self.align in ("embed", "hybrid") and not self.embed_model:
+            raise ValueError(f"align={self.align!r} requires embed_model; pass embed_model or use align='exact'")
         if self.top_k < 1:
             raise ValueError(f"top_k must be at least 1, got {self.top_k!r}")
         if not 0.0 <= self.embed_threshold <= 1.0:
@@ -628,7 +628,7 @@ class LLMMatching(FieldMatching):
 
     def _check_keys(self) -> None:
         missing = list(self.judge_adapter().missing_keys())
-        if self.align == "embed":
+        if self.align in ("embed", "hybrid"):
             missing += [k for k in self.embedder_adapter().missing_keys() if k not in missing]
         if missing:
             raise PermissionError(f"{self.name} requires {', '.join(missing)} in the environment")
@@ -644,16 +644,25 @@ class LLMMatching(FieldMatching):
     def aligner(self, *, _costs: list[adapter.Cost] | None = None) -> pairing.Pairer:
         if self.align == "exact":
             return pairing.pair_exact
+        if self.align == "lexical":
+            return pairing.pair_pipeline(pairing.add(
+                pairing.idf_exact_weights,
+                pairing.char_ngram_weights(n=3, top_k=max(self.top_k, 50)),
+            ))
         costs = _costs if _costs is not None else []
         embed_fn = _ask_embedder(self.embedder_adapter(), self.timeout, costs)
+        ser = lambda r: pairing.serialize_row(r, max_chars=_EMBED_MAX_CHARS)
+        if self.align == "hybrid":
+            k = max(self.top_k, 50)
+            return pairing.pair_pipeline(pairing.add(
+                pairing.idf_exact_weights,
+                pairing.char_ngram_weights(n=3, top_k=k),
+                pairing.top_k_embed(embed_fn, k=k, threshold=0.0, serialize=ser,
+                                    center=True, exact_below=2 * 10**6),
+            ))
         hybrid = pairing.add(
             pairing.exact_weights,
-            pairing.top_k_embed(
-                embed_fn,
-                k=self.top_k,
-                threshold=self.embed_threshold,
-                serialize=lambda r: pairing.serialize_row(r, max_chars=_EMBED_MAX_CHARS),
-            ),
+            pairing.top_k_embed(embed_fn, k=self.top_k, threshold=self.embed_threshold, serialize=ser),
         )
         return pairing.pair_pipeline(hybrid)
 

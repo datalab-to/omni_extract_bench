@@ -154,8 +154,9 @@ MAX_VECTOR_CELLS = 64 * 10**6
 
 
 def _named_overlap_csr(pred_rows: Sequence[Row], gold_rows: Sequence[Row],
-                       *, include_shared: bool = False):
-    """Sparse `(N, M)` matrix of canonical `(address, value)` matches (and optionally shared-address counts)."""
+                       *, include_shared: bool = False, idf: bool = False):
+    """Sparse `(N, M)` matrix of canonical `(address, value)` matches (optionally IDF-weighted so constant
+    boilerplate columns approach 0 while unique values stay 1.0, and optionally returning shared-address counts)."""
     n, m = len(pred_rows), len(gold_rows)
     vals: dict = {}
     addrs: dict = {}
@@ -187,7 +188,18 @@ def _named_overlap_csr(pred_rows: Sequence[Row], gold_rows: Sequence[Row],
         return sp.csr_matrix((np.ones(len(idx), np.int32), np.array(idx, np.int32),
                               np.array(ptr, np.int64)), shape=(rows, width))
 
-    matched_sp = (csr(pv, n, len(vals)) @ csr(gv, m, len(vals)).T).tocsr()
+    P = csr(pv, n, len(vals))
+    G = csr(gv, m, len(vals))
+    if idf and len(vals):
+        total = n + m
+        if total > 2:
+            df = np.asarray(P.sum(axis=0) + G.sum(axis=0)).ravel().astype(np.float64)
+            w = np.clip(np.log((total + 1.0) / np.maximum(df, 1.0)) / np.log((total + 1.0) / 2.0), 0.0, 1.0)
+            matched_sp = (P.astype(np.float64).multiply(w) @ G.astype(np.float64).T).tocsr()
+        else:
+            matched_sp = (P @ G.T).tocsr().astype(np.float64)
+    else:
+        matched_sp = (P @ G.T).tocsr()
     matched_sp.eliminate_zeros()
     if not include_shared:
         return matched_sp.astype(np.float64)
@@ -373,11 +385,10 @@ def _support_coords(support: sp.csr_matrix) -> tuple[np.ndarray, np.ndarray]:
     return coo.row[keep].astype(np.int32), coo.col[keep].astype(np.int32)
 
 
-def exact_weights(pred_rows: Sequence[Row], gold_rows: Sequence[Row],
-                  support: sp.csr_matrix | None, inexact: list[int]) -> sp.csr_matrix:
-    """Counts matching canonical leaves per row pair, including nested arrays recursively."""
+def _exact_overlap(pred_rows: Sequence[Row], gold_rows: Sequence[Row],
+                   support: sp.csr_matrix | None, inexact: list[int], *, idf: bool) -> sp.csr_matrix:
     n, m = len(pred_rows), len(gold_rows)
-    W = _named_overlap_csr(pred_rows, gold_rows)
+    W = _named_overlap_csr(pred_rows, gold_rows, idf=idf)
     if support is not None:
         mask = support.tocsr().copy()
         mask.eliminate_zeros()
@@ -411,6 +422,131 @@ def exact_weights(pred_rows: Sequence[Row], gold_rows: Sequence[Row],
                 W = (W + sp.csr_matrix((add_v, (add_r, add_c)), shape=(n, m), dtype=np.float64)).tocsr()
     W.eliminate_zeros()
     return W
+
+
+def exact_weights(pred_rows: Sequence[Row], gold_rows: Sequence[Row],
+                  support: sp.csr_matrix | None, inexact: list[int]) -> sp.csr_matrix:
+    """Counts matching canonical leaves per row pair, including nested arrays recursively."""
+    return _exact_overlap(pred_rows, gold_rows, support, inexact, idf=False)
+
+
+def idf_exact_weights(pred_rows: Sequence[Row], gold_rows: Sequence[Row],
+                      support: sp.csr_matrix | None, inexact: list[int]) -> sp.csr_matrix:
+    """IDF-weighted canonical leaf overlap: unique `(column, value)` matches score 1.0 while constant
+    boilerplate columns (such as `currency='USD'`) decay toward 0. Includes nested arrays recursively."""
+    return _exact_overlap(pred_rows, gold_rows, support, inexact, idf=True)
+
+
+def _l2_normalize_csr(X: sp.csr_matrix) -> sp.csr_matrix:
+    norms = np.sqrt(np.asarray(X.multiply(X).sum(axis=1)).ravel())
+    inv = np.divide(1.0, norms, out=np.zeros_like(norms), where=norms > 0)
+    return sp.diags(inv) @ X
+
+
+def _prune_csr_topk(W: sp.csr_matrix, k: int) -> tuple[sp.csr_matrix, bool]:
+    n, m = W.shape
+    cap = max(2 * k, k + 16)
+    pruned = False
+    rs: list[np.ndarray] = []
+    cs: list[np.ndarray] = []
+    vs: list[np.ndarray] = []
+
+    def take(indptr: np.ndarray, indices: np.ndarray, data: np.ndarray, count: int, transpose: bool) -> None:
+        nonlocal pruned
+        for i in range(count):
+            s, e = indptr[i], indptr[i + 1]
+            if s == e:
+                continue
+            vals, cols = data[s:e], indices[s:e]
+            if len(vals) > k:
+                order = np.argsort(-vals, kind="mergesort")
+                thresh = float(vals[order[k - 1]])
+                ties = np.flatnonzero(vals >= thresh - 1e-12)
+                picked = ties if len(ties) <= cap else order[:k]
+                if len(picked) < len(vals):
+                    pruned = True
+                cols, vals = cols[picked], vals[picked]
+            row_arr = np.full(len(cols), i, dtype=np.int32)
+            col_arr = cols.astype(np.int32)
+            rs.append(col_arr if transpose else row_arr)
+            cs.append(row_arr if transpose else col_arr)
+            vs.append(vals.astype(np.float64))
+
+    take(W.indptr, W.indices, W.data, n, transpose=False)
+    Wc = W.tocsc()
+    take(Wc.indptr, Wc.indices, Wc.data, m, transpose=True)
+    if not rs:
+        return sp.csr_matrix((n, m), dtype=np.float64), pruned
+    return _csr_from_max(n, m, np.concatenate(rs), np.concatenate(cs), np.concatenate(vs)), pruned
+
+
+def char_ngram_weights(*, n: int = 3, top_k: int = 50, exact_below: int = 2 * 10**6,
+                       max_field_chars: int = 2000) -> Stage:
+    """Column-scoped character n-gram TF-IDF cosine similarity (`O(nnz)` local sparse matmul, zero API calls).
+
+    Captures OCR typos (`Sarl Conofrance` vs `Sari Copofrance`), formatting variants, and near-match names
+    within matching columns while IDF automatically downweights boilerplate values."""
+    if n < 2:
+        raise ValueError(f"n must be at least 2, got {n!r}")
+
+    def _stage(pred_rows: Sequence[Row], gold_rows: Sequence[Row],
+               support: sp.csr_matrix | None, inexact: list[int]) -> sp.csr_matrix:
+        nr, mr = len(pred_rows), len(gold_rows)
+        if not nr or not mr:
+            return sp.csr_matrix((nr, mr), dtype=np.float64)
+        vocab: dict[tuple[Address, str], int] = {}
+
+        def build(rows: Sequence[Row]) -> sp.csr_matrix:
+            ptr, idx = [0], []
+            for r in rows:
+                for a, v in _raw(r).items():
+                    s = matchers.normalize_text(v)[:max_field_chars]
+                    if not s:
+                        continue
+                    padded = f" {s} "
+                    grams = {padded[i:i + n] for i in range(max(len(padded) - n + 1, 0))} or {padded}
+                    for g in grams:
+                        key = (a, g)
+                        j = vocab.get(key)
+                        if j is None:
+                            j = vocab[key] = len(vocab)
+                        idx.append(j)
+                ptr.append(len(idx))
+            return sp.csr_matrix(
+                (np.ones(len(idx), dtype=np.float64), np.array(idx, dtype=np.int32), np.array(ptr, dtype=np.int64)),
+                shape=(len(rows), len(vocab)),
+            )
+
+        P = build(pred_rows)
+        G = build(gold_rows)
+        if not vocab:
+            return sp.csr_matrix((nr, mr), dtype=np.float64)
+        if P.shape[1] < G.shape[1]:
+            P = sp.csr_matrix((P.data, P.indices, P.indptr), shape=(nr, G.shape[1]))
+        total = nr + mr
+        if total > 2:
+            df = np.asarray(P.sum(axis=0) + G.sum(axis=0)).ravel()
+            idf = np.log((total + 1.0) / np.maximum(df, 1.0))
+            P = P.multiply(idf).tocsr()
+            G = G.multiply(idf).tocsr()
+        P = _l2_normalize_csr(P)
+        G = _l2_normalize_csr(G)
+        W = (P @ G.T).tocsr()
+        W.eliminate_zeros()
+        if nr * mr > exact_below and W.nnz:
+            W, pruned = _prune_csr_topk(W, top_k)
+            if pruned:
+                inexact.append(max(nr, mr))
+        if support is not None:
+            mask = support.tocsr().copy()
+            mask.eliminate_zeros()
+            if mask.nnz:
+                mask.data[:] = 1.0
+            W = W.multiply(mask).tocsr()
+            W.eliminate_zeros()
+        return W
+
+    return _stage
 
 
 _EMBED_CHUNK_CELLS = 16 * 10**6
@@ -499,9 +635,15 @@ def top_k_embed(
     k: int = 15,
     threshold: float = 0.0,
     serialize: Callable[[Row], str] = serialize_row,
+    center: bool = False,
+    exact_below: int = 0,
 ) -> Stage:
     """Symmetric top-K retrieval from dense row embeddings (`O(N + M)` embed calls), returning positive
-    cosine similarities (`>= threshold`) as sparse weights. Sees nested arrays through `serialize`."""
+    cosine similarities (`>= threshold`) as sparse weights.
+
+    With `center=True` (when `n > 1 and m > 1`), subtracts the table's mean embedding vector before L2
+    normalisation so shared schema boilerplate (`column: ... | currency: USD`) cancels out. With
+    `exact_below > 0`, tables with `n * m <= exact_below` keep every positive pair without top-K pruning."""
     if k < 1:
         raise ValueError(f"k must be at least 1, got {k!r}")
     if not 0.0 <= threshold <= 1.0:
@@ -514,9 +656,14 @@ def top_k_embed(
             return sp.csr_matrix((n, m), dtype=np.float64)
         texts = [serialize(r) for r in pred_rows] + [serialize(r) for r in gold_rows]
         vecs = _embed_unique(texts, embed_fn)
+        if center and n > 1 and m > 1:
+            vecs = vecs - vecs.mean(axis=0, keepdims=True)
+            norms = np.linalg.norm(vecs, axis=1, keepdims=True)
+            vecs = np.divide(vecs, norms, out=np.zeros_like(vecs), where=norms > 0)
         ep, eg = vecs[:n], vecs[n:]
-        r1, c1, v1, p1 = _topk_dense(ep, eg, k)
-        c2, r2, v2, p2 = _topk_dense(eg, ep, k)
+        k_eff = max(n, m) if (exact_below and n * m <= exact_below) else k
+        r1, c1, v1, p1 = _topk_dense(ep, eg, k_eff)
+        c2, r2, v2, p2 = _topk_dense(eg, ep, k_eff)
         W = _csr_from_max(n, m, np.concatenate([r1, r2]), np.concatenate([c1, c2]), np.concatenate([v1, v2]))
         if threshold > 0.0 and W.nnz:
             W.data[W.data < threshold] = 0.0

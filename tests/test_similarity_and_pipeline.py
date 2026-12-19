@@ -711,3 +711,52 @@ def test_serialize_row_water_fills_budget_across_fields():
     leaves1 = documents.flatten({"r": [{"body": "z" * 5000}]})
     row1 = pairing._extract_rows_at(leaves1, ((documents.KEY, "r"),), frozenset())[0]
     assert len(pairing.serialize_row(row1, max_chars=200)) == 200
+
+
+def test_idf_exact_char_ngram_and_mean_centered_embeddings():
+    # 1. IDF downweights constant boilerplate columns relative to a unique identifying column.
+    schema = {"properties": {"rows": {"type": "array", "items": {"properties": {
+        "currency": {"type": "string"},
+        "status": {"type": "string"},
+        "name": {"type": "string"},
+    }}}}}
+    gold = {"rows": [
+        {"currency": "USD", "status": "OPEN", "name": "Sarl Conofrance"},
+        {"currency": "USD", "status": "OPEN", "name": "Beta Logistics"},
+        {"currency": "USD", "status": "OPEN", "name": "Gamma Holdings"},
+        {"currency": "USD", "status": "OPEN", "name": "Delta Foods"},
+    ]}
+    # Pred has OCR typos on all 4 names, plus row 0's status was misread while currency stayed USD.
+    pred = {"rows": [
+        {"currency": "USD", "status": "OPEN", "name": "Delta Foodz"},
+        {"currency": "USD", "status": "CLOSED", "name": "Sari Copofrance"},
+        {"currency": "USD", "status": "OPEN", "name": "Gamma Holdingz"},
+        {"currency": "USD", "status": "OPEN", "name": "Beta Logisticz"},
+    ]}
+    aligner = pair_pipeline(pairing.add(pairing.idf_exact_weights, pairing.char_ngram_weights(n=3)))
+    res = score(pred, gold, schema, matcher=matchers.any_of(matchers.exact, matchers.fuzzy(0.8)), aligner=aligner)
+    assert res["matched_rows"] == 4
+    assert res["misread"] == 1  # only the CLOSED vs OPEN status; all 4 names paired and matched!
+
+    # 2. Mean-centering cancels a shared boilerplate direction across rows.
+    # Every vector sits near [10.0, 0.0] (raw cosine > 0.99 between unrelated rows), differing only in axis 1.
+    def biased_embed(texts):
+        return np.array([[10.0, 1.0 if ("IBM" in t or "International" in t) else -1.0]
+                         for t in texts], dtype=np.float32)
+
+    gold2 = {"rows": [
+        {"currency": "USD", "status": "OPEN", "name": "International Business Machines"},
+        {"currency": "USD", "status": "OPEN", "name": "Alphabet Inc"},
+    ]}
+    pred2 = {"rows": [
+        {"currency": "USD", "status": "OPEN", "name": "Google"},
+        {"currency": "USD", "status": "OPEN", "name": "IBM"},
+    ]}
+    aligner2 = pair_pipeline(
+        pairing.top_k_embed(biased_embed, k=5, threshold=0.0, center=True, exact_below=100),
+    )
+    want = {("IBM", "International Business Machines"), ("Google", "Alphabet Inc")}
+    res2 = score(pred2, gold2, schema,
+                 matcher=matchers.any_of(matchers.exact, lambda ps: [(p.pred, p.gold) in want for p in ps]),
+                 aligner=aligner2)
+    assert res2["accuracy"] == 1.0 and res2["matching_exact"] is True
