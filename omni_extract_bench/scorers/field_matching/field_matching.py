@@ -429,6 +429,12 @@ class LLMJudge(adapter.Adapter[Sequence[dict[str, Any]]]):
         return adapter.Call(raw=verdicts, cost=cost)
 
 
+_EMBED_MAX_CHARS = 4000
+_EMBED_BATCH_ITEMS = 128
+_EMBED_BATCH_CHARS = 100_000
+_EMBED_TRUNCATE_CAPS = (_EMBED_MAX_CHARS, 1500, 500)
+
+
 @dataclasses.dataclass(frozen=True)
 class RowEmbedder(adapter.Adapter[Sequence[str]]):
     """OpenAI-compatible embedding adapter (OpenRouter by default), called via `scorer.ask` with cost tracking."""
@@ -447,11 +453,19 @@ class RowEmbedder(adapter.Adapter[Sequence[str]]):
         import openai
 
         client = _openai_client(self.base_url)
-        chunk = [t[:8000] if t else " " for t in texts]
-        try:
-            resp = client.embeddings.create(model=self.model, input=chunk, timeout=timeout)
-        except (openai.APIError, TimeoutError, OSError) as exc:
-            _raise_api_error(exc)
+        resp = None
+        chunk: list[str] = []
+        for idx, cap in enumerate(_EMBED_TRUNCATE_CAPS):
+            chunk = [(s[:cap] if (s := t.strip()) else " ") for t in texts]
+            try:
+                resp = client.embeddings.create(model=self.model, input=chunk, timeout=timeout)
+                break
+            except (openai.APIError, TimeoutError, OSError) as exc:
+                # Note: dense CJK/LaTeX/symbol rows can exceed 8,192 tokens even below 4,000 chars; shrink and retry.
+                if getattr(exc, "status_code", None) == 400 and idx + 1 < len(_EMBED_TRUNCATE_CAPS):
+                    continue
+                _raise_api_error(exc)
+        assert resp is not None
         cost = _usage_cost(resp, self.base_url)
         with adapter.reading("embedder response"):
             ordered = sorted(resp.data, key=lambda d: d.index)
@@ -515,16 +529,35 @@ def _ask_judge(judge_adapter: adapter.Adapter, timeout: float,
     return _run_batch
 
 
+def _embed_chunks(texts: Sequence[str], max_items: int = _EMBED_BATCH_ITEMS,
+                  max_chars: int = _EMBED_BATCH_CHARS) -> list[list[str]]:
+    """Splits `texts` into batches bounded by both item count and total characters (preventing 300k-token
+    batch HTTP 400s when many long rows are embedded together)."""
+    chunks: list[list[str]] = []
+    cur: list[str] = []
+    chars = 0
+    for t in texts:
+        n = min(len(t), _EMBED_MAX_CHARS) or 1
+        if cur and (len(cur) >= max_items or chars + n > max_chars):
+            chunks.append(cur)
+            cur, chars = [], 0
+        cur.append(t)
+        chars += n
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+
 def _ask_embedder(embed_adapter: RowEmbedder, timeout: float,
-                  costs: list[adapter.Cost], batch_size: int = 128):
+                  costs: list[adapter.Cost], batch_size: int = _EMBED_BATCH_ITEMS):
     def _embed(texts: Sequence[str]):
         import numpy as np
 
         if not texts:
             return np.empty((0, 0), dtype=np.float32)
         fetched: list[Any] = []
-        for start in range(0, len(texts), batch_size):
-            rec = scorer.ask(embed_adapter, list(texts[start:start + batch_size]), timeout=timeout)
+        for chunk in _embed_chunks(texts, max_items=batch_size):
+            rec = scorer.ask(embed_adapter, chunk, timeout=timeout)
             costs.append(_cost_from_record(rec))
             fetched.extend(np.asarray(v, dtype=np.float32) for v in rec["output"])
         return np.vstack(fetched)

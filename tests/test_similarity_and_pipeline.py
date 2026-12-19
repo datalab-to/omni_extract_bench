@@ -647,3 +647,37 @@ def test_llm_matching_verdict_parser_cost_rubric_and_cli(tmp_path, capsys, monke
     with pytest.raises(errors.Unscored, match="failing_judge"):
         lm_fail.score({"holdings": [{"currency": "USD", "issuer": "IBM"}]},
                       Gold({"holdings": [{"currency": "USD", "issuer": "International Business Machines"}]}, schema))
+
+
+def test_row_embedder_truncation_batch_budget_and_http_400_retry(monkeypatch):
+    import httpx
+    import openai
+    from omni_extract_bench.scorers.field_matching import RowEmbedder
+
+    # 1. Batch character budget splits long rows so total request tokens stay bounded.
+    chunks = fm_mod._embed_chunks(["x" * 10_000 for _ in range(40)])
+    assert len(chunks) == 2 and [len(c) for c in chunks] == [25, 15]
+
+    # 2. RowEmbedder truncates to 4,000 chars, turns whitespace into " ", and shrinks further on HTTP 400.
+    seen_lengths: list[list[int]] = []
+
+    class TruncatingClient:
+        class embeddings:
+            @staticmethod
+            def create(*, model, input, timeout):
+                seen_lengths.append([len(s) for s in input])
+                if max(len(s) for s in input) > 1500:
+                    req = httpx.Request("POST", "https://openrouter.ai/api/v1/embeddings")
+                    raise openai.APIStatusError(
+                        "maximum context length is 8192 tokens",
+                        response=httpx.Response(400, request=req),
+                        body={"error": "too many tokens"},
+                    )
+                data = [SimpleNamespace(index=i, embedding=[1.0, 0.0]) for i in range(len(input))]
+                return SimpleNamespace(data=data, usage=SimpleNamespace(prompt_tokens=10, cost=0.0001))
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-test-fake")
+    monkeypatch.setattr(fm_mod, "_openai_client", lambda base_url: TruncatingClient())
+    call = RowEmbedder().call(["a" * 12_000, "   "], timeout=30.0)
+    assert seen_lengths == [[4000, 1], [1500, 1]]
+    assert len(call.raw) == 2
