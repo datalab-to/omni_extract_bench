@@ -140,7 +140,7 @@ def test_fuzzy_any_of_dedup_and_batched():
 
 
 def test_sparse_pairs_continuous_weights_match_dense_optimum():
-    # Regression test (Opus A1): escape weights must not beat a real continuous-weight gain.
+    # Escape weights must not beat a real continuous-weight gain.
     W_2x2 = np.array([[0.95, 0.5], [0.5, 0.0]])
     p_sp, _, _ = matching.sparse_pairs([0, 1], [0, 1], sp.csr_matrix(W_2x2))
     p_dn, _, _ = matching.optimal_pairs([0, 1], [0, 1], weights=W_2x2.tolist())  # also tests nested list input
@@ -215,6 +215,15 @@ def test_peel_exact_eliminates_duplicate_row_starvation_and_exactness_flag():
     assert sum(len(c) for c in embed_calls) == 2
     # Only 1x1 remained after peeling (<= k=3), so nothing was pruned -> matching_exact is True!
     assert res["matching_exact"] is True
+
+    # When threshold drops positive edges even with m <= k, matching_exact must report False.
+    aligner_cut = pair_pipeline(pairing.top_k_embed(
+        lambda ts: np.array([[1.0, 0.0], [0.1, 0.99], [1.0, 0.0], [0.99, 0.1]], dtype=np.float32),
+        k=5, threshold=0.9,
+    ))
+    g2 = {"lines": [{"item": "a"}, {"item": "b"}]}
+    p2 = {"lines": [{"item": "c"}, {"item": "d"}]}
+    assert score(p2, g2, schema, aligner=aligner_cut)["matching_exact"] is False
 
 
 def test_add_stage_breaks_constant_column_ties_with_vector_similarity():
@@ -380,7 +389,11 @@ def test_fuzzy_matching_guards_and_rapidfuzz_requirement():
     if not _has_rapidfuzz():
         with pytest.raises(ImportError, match="rapidfuzz"):
             FuzzyMatching()
-        return
+        pytest.skip("rapidfuzz not installed")
+
+    # digit_runs folds thousands commas and preserves signs.
+    assert matchers.digit_runs("1,000 units") == matchers.digit_runs("1000 units")
+    assert matchers.digit_runs("-5 mg daily") != matchers.digit_runs("+5 mg daily")
 
     schema = {"type": "object", "properties": {
         "date": {"type": "string"},
@@ -456,18 +469,22 @@ def test_oeb_score_grade_and_configure_validation(tmp_path, capsys):
     import pyarrow.parquet as pq
     from tests.folders import oeb, predictions
 
-    # cli.build_scorers uses adapter.configure (strict type coercion) and rejects foreign keys.
+    # cli.build_scorers uses adapter.configure (strict type coercion) and rejects foreign keys and bad optional types.
     with pytest.raises(ValueError, match="only asked for"):
         cli.build_scorers(["llm_matching"], '{"field_matching": {}}')
     with pytest.raises(ValueError):
         cli.build_scorers(["llm_matching"], '{"top_k": "not-an-int"}')
+    with pytest.raises(ValueError, match="embed_model"):
+        cli.build_scorers(["llm_matching"], '{"embed_model": 123}')
+    with pytest.raises(ValueError, match="judge"):
+        cli.build_scorers(["llm_matching"], '{"judge": "not-an-adapter"}')
 
     # LLMMatching does not shadow Scorer.batch_size (500).
     assert LLMMatching().batch_size == 500
     assert LLMMatching().leaf_batch_size == 20
 
     if not _has_rapidfuzz():
-        return
+        pytest.skip("rapidfuzz not installed")
 
     schema = {"type": "object", "properties": {"company": {"type": "string"}}}
     ds = tmp_path / "ds"
@@ -525,7 +542,10 @@ def test_llm_matching_verdict_parser_cost_rubric_and_cli(tmp_path, capsys, monke
     with pytest.raises(ValueError, match="boolean"):
         fm_mod._parse_verdicts_json(json.dumps({"verdicts": [{"id": 0, "match": "yes", "reason": "ok"}]}), 1)
 
-    # 2. Paid malformed response preserves cost on SystemFailed (Opus A3)
+    # 2. Paid malformed response preserves cost on SystemFailed, and OpenAI timeout/connection errors are transient.
+    import httpx
+    import openai
+
     class BadJsonClient:
         class chat:
             class completions:
@@ -543,9 +563,21 @@ def test_llm_matching_verdict_parser_cost_rubric_and_cli(tmp_path, capsys, monke
         LLMJudge().call([{"id": 0, "field": "x", "gold": "a", "pred": "b"}], timeout=30.0)
     assert exc_info.value.cost.usd == pytest.approx(0.0005)
 
-    # 3. End-to-end mocked client (BYOK cost, ancestor descriptions, slottable rubric, oeb score CLI)
+    for exc_obj in (
+        openai.APITimeoutError(request=httpx.Request("POST", "https://openrouter.ai/api/v1/chat/completions")),
+        openai.APIConnectionError(request=httpx.Request("POST", "https://openrouter.ai/api/v1/chat/completions")),
+    ):
+        with pytest.raises(errors.SystemFailed) as t_exc:
+            fm_mod._raise_api_error(exc_obj)
+        assert t_exc.value.transient is True
+
+    # 3. End-to-end mocked client (BYOK cost, ancestor descriptions, slottable rubric, <items> wrapper, oeb score CLI)
     embed_batches: list[list[str]] = []
     judge_payloads: list[tuple[str, list[dict]]] = []
+
+    def _unwrap_items(content: str) -> list[dict]:
+        assert content.startswith("<items>\n") and content.endswith("\n</items>")
+        return json.loads(content[len("<items>\n"):-len("\n</items>")])
 
     class FakeClient:
         class embeddings:
@@ -564,8 +596,8 @@ def test_llm_matching_verdict_parser_cost_rubric_and_cli(tmp_path, capsys, monke
             class completions:
                 @staticmethod
                 def create(**req):
-                    judge_payloads.append((req["messages"][0]["content"], json.loads(req["messages"][1]["content"])))
-                    items = judge_payloads[-1][1]
+                    items = _unwrap_items(req["messages"][1]["content"])
+                    judge_payloads.append((req["messages"][0]["content"], items))
                     verdicts = [{
                         "id": it["id"],
                         "match": ("IBM" in str(it["pred"]) and "International" in str(it["gold"]))
@@ -618,7 +650,7 @@ def test_llm_matching_verdict_parser_cost_rubric_and_cli(tmp_path, capsys, monke
     assert judge_payloads[0][0] == custom_rubric
     assert all(it["description"] == "Schedule of investments > Legal company name" for it in judge_payloads[0][1])
 
-    # `oeb score --scorer llm_matching` returns cost fields too (Hydrogen #2).
+    # `oeb score --scorer llm_matching` returns cost fields too.
     (tmp_path / "p.json").write_text(json.dumps(pred))
     (tmp_path / "g.json").write_text(json.dumps(gold))
     (tmp_path / "s.json").write_text(json.dumps(schema))
@@ -628,11 +660,13 @@ def test_llm_matching_verdict_parser_cost_rubric_and_cli(tmp_path, capsys, monke
     cli_out = json.loads(out)
     assert cli_out["accuracy"] == 1.0 and cli_out["judge_usd"] == pytest.approx(0.00025)
 
-    # Missing key raises PermissionError upfront (including embedder key check).
+    # Missing key raises PermissionError upfront, strictly matching base_url (OPENAI_API_KEY does not satisfy OpenRouter).
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
-    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-openai-only")
     with pytest.raises(PermissionError, match="OPENROUTER_API_KEY"):
         lm.score(pred, Gold(gold, schema))
+    assert LLMJudge(base_url="https://api.openai.com/v1").missing_keys() == []
+    assert LLMJudge(base_url="https://openrouter.ai/api/v1").missing_keys() == ["OPENROUTER_API_KEY"]
 
     # Bring-your-own judge adapter: exhausted transient failure raises errors.Unscored via scorer.ask.
     @dataclasses.dataclass(frozen=True)
@@ -682,6 +716,23 @@ def test_row_embedder_truncation_batch_budget_and_http_400_retry(monkeypatch):
     assert seen_lengths == [[4000, 1], [1500, 1]]
     assert len(call.raw) == 2
 
+    # Non-token HTTP 400 (such as an invalid model name) fails immediately without shrink-retrying.
+    bad_calls = 0
+
+    class BadModelClient:
+        class embeddings:
+            @staticmethod
+            def create(*, model, input, timeout):
+                nonlocal bad_calls
+                bad_calls += 1
+                req = httpx.Request("POST", "https://openrouter.ai/api/v1/embeddings")
+                raise openai.APIStatusError("unknown model", response=httpx.Response(400, request=req), body={"error": "bad model"})
+
+    monkeypatch.setattr(fm_mod, "_openai_client", lambda base_url: BadModelClient())
+    with pytest.raises(errors.SystemFailed):
+        RowEmbedder(model="nope").call(["hello"], timeout=30.0)
+    assert bad_calls == 1
+
 
 def test_serialize_row_water_fills_budget_across_fields():
     # One huge alphabetically-first column must not crowd out short identifying columns after it.
@@ -698,6 +749,13 @@ def test_serialize_row_water_fills_budget_across_fields():
     assert "c_date: 2024-03-31" in text
     assert "d_amount: 125.0" in text
     assert "a_notes: xxx" in text
+
+    # Ultra-wide 60-column row keeps readable `key: val` entries instead of shredding into 1-char stubs.
+    wide_leaves = documents.flatten({"r": [{f"col{i:02d}": f"val{i:02d}" for i in range(60)}]})
+    wide_row = pairing._extract_rows_at(wide_leaves, ((documents.KEY, "r"),), frozenset())[0]
+    wide_text = pairing.serialize_row(wide_row, max_chars=200)
+    assert len(wide_text) <= 200
+    assert "col00: val00" in wide_text and "col05: val05" in wide_text
 
     # Four equally huge columns share the budget evenly.
     leaves4 = documents.flatten({"r": [{f"k{i}": chr(65 + i) * 5000 for i in range(4)}]})

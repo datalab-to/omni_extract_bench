@@ -23,7 +23,8 @@ from . import documents, recognise, values
 from .documents import Address
 
 EMPTY_SCHEMA: Mapping[str, Any] = MappingProxyType({})
-_NUM_RUN = re.compile(r"\d+(?:\.\d+)?")
+_THOUSANDS = re.compile(r"(?<=\d),(?=\d{3}(?:\D|$))")
+_NUM_RUN = re.compile(r"[+-]?\d+(?:\.\d+)?")
 
 
 class LeafPair(NamedTuple):
@@ -88,17 +89,22 @@ def exact(pairs: Sequence[LeafPair]) -> list[bool]:
 
 
 def digit_runs(s: str) -> tuple[str, ...]:
-    """Every numeric run in `s`, with leading integer zeros and trailing fractional zeros folded so
-    `19° 03.485' S` matches `19° 3.485' S` while `0.05` stays distinct from `0.5` and `1200 °C` from `1100 °C`."""
+    """Every signed numeric run in `s`, folding thousands commas, leading integer zeros, and trailing
+    fractional zeros so `1,000` == `1000` and `19° 03.485' S` == `19° 3.485' S`, while `-5` != `+5`,
+    `0.05` != `0.5`, and `1200 °C` != `1100 °C`."""
+    cleaned = _THOUSANDS.sub("", s)
     out: list[str] = []
-    for raw in _NUM_RUN.findall(s):
-        whole, dot, frac = raw.partition(".")
+    for raw in _NUM_RUN.findall(cleaned):
+        sign = "-" if raw.startswith("-") else ("+" if raw.startswith("+") else "")
+        body = raw[1:] if sign else raw
+        whole, dot, frac = body.partition(".")
         whole = whole.lstrip("0") or "0"
         if dot:
             frac = frac.rstrip("0")
-            out.append(f"{whole}.{frac}" if frac else whole)
+            num = f"{whole}.{frac}" if frac else whole
         else:
-            out.append(whole)
+            num = whole
+        out.append(f"{sign}{num}")
     return tuple(out)
 
 

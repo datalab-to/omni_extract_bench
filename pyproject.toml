@@ -29,8 +29,7 @@ harness = [
     "openai>=1.0",
 ]
 
-# Fast C++ fuzzy string matching for `FuzzyMatching` (`rapidfuzz.process.cdist`). Without it,
-# `FuzzyMatching(metric="ratio")` falls back to stdlib `difflib`.
+# Deterministic C++ fuzzy string matching required by `FuzzyMatching` (`rapidfuzz.process.cdist`).
 fuzzy = [
     "rapidfuzz>=3.0",
 ]
@@ -53,6 +52,7 @@ benchmark = [
 test = [
     "pytest>=8.0",
     "pytest-xdist>=3.5",
+    "rapidfuzz>=3.0",
 ]
 
 [project.urls]

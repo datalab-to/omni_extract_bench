@@ -290,15 +290,30 @@ def pair_exact(pred: dict[Hashable, Row], gold: dict[Hashable, Row]) -> tuple[li
 
 
 def _join_budgeted(parts: Sequence[str], max_chars: int | None, sep: str = " | ") -> str:
-    """Joins `parts` with `sep`, keeping total length within `max_chars` via water-filling so short fields
-    stay intact and long fields share the remaining budget equally."""
+    """Joins `parts` with `sep`, keeping total length within `max_chars`.
+
+    Uses water-filling when every field can receive a readable slice (`>= 16` chars), keeping short
+    identifying fields intact while sharing remaining budget across long prose fields. On ultra-wide rows
+    where even `16` chars per field wouldn't fit, packs readable field slices in order instead of shredding
+    every key into a 1-character stub."""
     if not parts:
         return ""
     if max_chars is None:
         return sep.join(parts)
-    budget = max(max_chars - len(sep) * (len(parts) - 1), len(parts))
-    if sum(len(p) for p in parts) <= budget:
+    if sum(len(p) for p in parts) + len(sep) * (len(parts) - 1) <= max_chars:
         return sep.join(parts)
+    budget = max_chars - len(sep) * (len(parts) - 1)
+    if budget // len(parts) < 16:
+        out: list[str] = []
+        used = 0
+        for p in parts:
+            room = max_chars - used - (len(sep) if out else 0)
+            if room < 8:
+                break
+            piece = p[:room]
+            out.append(piece)
+            used += len(piece) + (len(sep) if len(out) > 1 else 0)
+        return sep.join(out)
     # Water-fill shortest parts first so short identifying columns are never truncated by one huge prose field.
     rem = budget
     cap = budget
@@ -332,7 +347,9 @@ def serialize_row(row: Row, *, max_chars: int | None = None) -> str:
     for a in sorted(raw, key=show):
         parts.append(str(raw[a]) if not a else f"{show(a)}: {raw[a]}")
     for path in sorted(row.arrays, key=show):
-        kids = sorted((r.key, serialize_row(r, max_chars=max_chars)) for r in row.arrays[path].values())
+        vals = row.arrays[path].values()
+        child_cap = None if max_chars is None else max(32, max_chars // max(len(vals), 1))
+        kids = sorted((r.key, serialize_row(r, max_chars=child_cap)) for r in vals)
         inner = _join_budgeted([text for _, text in kids], max_chars, sep="; ")
         parts.append(f"{show(path)}: [{inner}]")
     return _join_budgeted(parts, max_chars, sep=" | ")
@@ -437,7 +454,8 @@ def _embed_unique(texts: Sequence[str], embed_fn: Callable[[Sequence[str]], np.n
     return vecs[ids]
 
 
-def _topk_dense(A: np.ndarray, B: np.ndarray, k: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, bool]:
+def _topk_dense(A: np.ndarray, B: np.ndarray, k: int,
+                threshold: float = 0.0) -> tuple[np.ndarray, np.ndarray, np.ndarray, bool]:
     n, m = A.shape[0], B.shape[0]
     chunk = max(1, _EMBED_CHUNK_CELLS // max(m, 1))
     cap = max(2 * k, k + 16)
@@ -451,7 +469,9 @@ def _topk_dense(A: np.ndarray, B: np.ndarray, k: int) -> tuple[np.ndarray, np.nd
         if m <= k:
             for off in range(end - start):
                 row = sims[off]
-                keep = np.flatnonzero(row > 0.0)
+                keep = np.flatnonzero(row >= threshold) if threshold > 0.0 else np.flatnonzero(row > 0.0)
+                if threshold > 0.0 and len(keep) < int(np.count_nonzero(row > 0.0)):
+                    pruned = True
                 if len(keep):
                     out_r.append(np.full(len(keep), start + off, dtype=np.int32))
                     out_c.append(keep.astype(np.int32))
@@ -461,17 +481,24 @@ def _topk_dense(A: np.ndarray, B: np.ndarray, k: int) -> tuple[np.ndarray, np.nd
         for off in range(end - start):
             row = sims[off]
             cols = top[off]
-            thresh = float(row[cols].min())
+            thresh = max(float(row[cols].min()), threshold)
             ties = np.flatnonzero(row >= thresh - _FLOAT32_TIE_EPS)
-            picked = ties if len(ties) <= cap else cols
+            if len(ties) <= cap:
+                picked = ties
+            else:
+                strictly_above = np.flatnonzero(row > thresh + _FLOAT32_TIE_EPS)
+                at_boundary = np.flatnonzero((row >= thresh - _FLOAT32_TIE_EPS) & (row <= thresh + _FLOAT32_TIE_EPS))
+                # Deterministic tie-break by sorted column index preserves P2 permutation invariance.
+                picked = np.concatenate([strictly_above, at_boundary[:max(cap - len(strictly_above), 0)]])
+            vals = row[picked]
+            keep = vals >= threshold if threshold > 0.0 else vals > 0.0
+            picked, vals = picked[keep], vals[keep]
             if len(picked) < int(np.count_nonzero(row > 0.0)):
                 pruned = True
-            vals = row[picked]
-            pos = vals > 0.0
-            if pos.any():
-                out_r.append(np.full(int(pos.sum()), start + off, dtype=np.int32))
-                out_c.append(picked[pos].astype(np.int32))
-                out_v.append(vals[pos].astype(np.float64))
+            if len(picked):
+                out_r.append(np.full(len(picked), start + off, dtype=np.int32))
+                out_c.append(picked.astype(np.int32))
+                out_v.append(vals.astype(np.float64))
     if not out_r:
         return np.empty(0, dtype=np.int32), np.empty(0, dtype=np.int32), np.empty(0, dtype=np.float64), pruned
     return np.concatenate(out_r), np.concatenate(out_c), np.concatenate(out_v), pruned
@@ -515,12 +542,9 @@ def top_k_embed(
         texts = [serialize(r) for r in pred_rows] + [serialize(r) for r in gold_rows]
         vecs = _embed_unique(texts, embed_fn)
         ep, eg = vecs[:n], vecs[n:]
-        r1, c1, v1, p1 = _topk_dense(ep, eg, k)
-        c2, r2, v2, p2 = _topk_dense(eg, ep, k)
+        r1, c1, v1, p1 = _topk_dense(ep, eg, k, threshold)
+        c2, r2, v2, p2 = _topk_dense(eg, ep, k, threshold)
         W = _csr_from_max(n, m, np.concatenate([r1, r2]), np.concatenate([c1, c2]), np.concatenate([v1, v2]))
-        if threshold > 0.0 and W.nnz:
-            W.data[W.data < threshold] = 0.0
-            W.eliminate_zeros()
         if p1 or p2:
             inexact.append(max(n, m))
         if support is not None:
