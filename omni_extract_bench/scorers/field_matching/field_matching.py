@@ -657,7 +657,7 @@ class LLMMatching(FieldMatching):
             return pairing.pair_pipeline(pairing.add(
                 pairing.idf_exact_weights,
                 pairing.char_ngram_weights(n=3, top_k=k),
-                pairing.top_k_embed(embed_fn, k=k, threshold=0.0, serialize=ser,
+                pairing.top_k_embed(embed_fn, k=k, threshold=0.2, serialize=ser,
                                     center=True, exact_below=2 * 10**6),
             ))
         hybrid = pairing.add(
