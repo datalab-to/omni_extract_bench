@@ -159,9 +159,9 @@ _SCH = {"type": "object", "properties": {
 _V = {v.result: v for v in verdicts_of({"a": "X", "c": "Z", "g": {"k": "v"}},
                                     {"a": "X", "b": "Y", "g": {"k": "v"}}, _SCH)}
 
-report("Verdict carries raw and canon for each side",
+report("Verdict carries raw and canon for each side, plus optional note",
        Verdict._fields == ("address", "gold_raw", "pred_raw",
-                           "gold_canon", "pred_canon", "result"), f"{Verdict._fields}")
+                           "gold_canon", "pred_canon", "result", "note"), f"{Verdict._fields}")
 report("a missing address has no pred side",
        _V["unfound"].pred_raw is None and _V["unfound"].pred_canon is None
        and _V["unfound"].gold_raw == "Y")
