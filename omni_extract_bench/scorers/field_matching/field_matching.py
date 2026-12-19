@@ -12,6 +12,7 @@ the rest is the comparison, on its own."""
 from __future__ import annotations
 
 import collections
+import concurrent.futures
 import dataclasses
 import functools
 import json
@@ -23,7 +24,7 @@ from typing import Any, ClassVar, NamedTuple
 from omni_bench_core import adapter, errors, scorer
 
 from ... import data
-from . import compare, documents, matchers, pairing
+from . import compare, documents, matchers, matching, pairing
 
 
 class Gold(NamedTuple):
@@ -565,6 +566,283 @@ def _ask_embedder(embed_adapter: RowEmbedder, timeout: float,
     return _embed
 
 
+_SELECTOR_RESPONSE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "selected": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "integer"},
+                    "cid": {"type": ["integer", "null"]},
+                    "second_cid": {"type": ["integer", "null"]},
+                    "reason": {"type": "string"},
+                },
+                "required": ["id", "cid", "second_cid", "reason"],
+                "additionalProperties": False,
+            },
+        }
+    },
+    "required": ["selected"],
+    "additionalProperties": False,
+}
+
+
+def _selector_prompt(rubric: str) -> str:
+    return (
+        "You are aligning extracted rows against ground truth candidate rows from the same document.\n"
+        "For each item, compare `pred_row` against the numbered `candidates` and choose which candidate "
+        "would earn the most matching fields under the grading rubric below (breaking ties by the same "
+        "underlying entity or record).\n\n"
+        "Rules:\n"
+        "- Return `cid`: the integer `cid` of the best matching candidate, or `null` if no candidate "
+        "shares any meaningful matching field with `pred_row` under the rubric.\n"
+        "- Optionally return `second_cid`: a distinct runner-up `cid` ONLY if it is also a plausible match, "
+        "otherwise `null`.\n"
+        "- Contrast the candidates directly: small differences in IDs, numbers, dates, qualifiers, or "
+        "language rules in the rubric decide which candidate matches best.\n"
+        "- Keep `reason` concise (3 to 10 words).\n\n"
+        "Grading rubric:\n"
+        f"{rubric}"
+    )
+
+
+def _parse_selector_json(text: str, cand_counts: Sequence[int]) -> list[dict[str, Any]]:
+    data_obj = json.loads(_strip_code_fence(text))
+    if not isinstance(data_obj, dict) or not isinstance(data_obj.get("selected"), list):
+        raise ValueError("row selector response missing 'selected' list")
+    by_id: dict[int, dict[str, Any]] = {}
+    for item in data_obj["selected"]:
+        if not isinstance(item, dict):
+            raise ValueError(f"selector entry must be an object, got {item!r}")
+        idx = item.get("id")
+        if not _is_int(idx) or not 0 <= idx < len(cand_counts):
+            raise ValueError(f"invalid selector id {idx!r} for batch of {len(cand_counts)}")
+        if idx in by_id:
+            raise ValueError(f"row selector returned duplicate id {idx}")
+        limit = cand_counts[idx]
+        cid, second = item.get("cid"), item.get("second_cid")
+        if cid is not None and (not _is_int(cid) or not 0 <= cid < limit):
+            raise ValueError(f"selector item {idx} returned invalid cid {cid!r} for {limit} candidates")
+        if second is not None and (not _is_int(second) or not 0 <= second < limit):
+            raise ValueError(f"selector item {idx} returned invalid second_cid {second!r} for {limit} candidates")
+        if second is not None and second == cid:
+            second = None
+        by_id[idx] = {"cid": cid, "second_cid": second, "reason": str(item.get("reason") or "").strip()}
+    missing = [i for i in range(len(cand_counts)) if i not in by_id]
+    if missing:
+        raise ValueError(f"row selector omitted ids {missing[:5]}")
+    return [by_id[i] for i in range(len(cand_counts))]
+
+
+@dataclasses.dataclass(frozen=True)
+class RowSelector(adapter.Adapter[Sequence[dict[str, Any]]]):
+    """ComEM-style listwise row selector informed by the user's leaf `rubric`, called via `scorer.ask`."""
+
+    name: ClassVar[str] = "row_selector"
+    keys: ClassVar[tuple[str, ...]] = ("OPENROUTER_API_KEY",)
+    backoff: ClassVar[tuple[float, ...]] = (2.0, 5.0, 15.0)
+
+    model: str = DEFAULT_LLM_MODEL
+    rubric: str = DEFAULT_RUBRIC
+    base_url: str = DEFAULT_LLM_BASE_URL
+    reasoning_effort: str | None = "low"
+
+    def missing_keys(self) -> list[str]:
+        return [] if os.environ.get("OPENAI_API_KEY") else super().missing_keys()
+
+    def call(self, items: Sequence[dict[str, Any]], *, timeout: float) -> adapter.Call:
+        import openai
+
+        client = _openai_client(self.base_url)
+        req: dict[str, Any] = {
+            "model": self.model,
+            "temperature": 0.0,
+            "messages": [
+                {"role": "system", "content": _selector_prompt(self.rubric)},
+                {"role": "user", "content": json.dumps(list(items), ensure_ascii=False)},
+            ],
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {"name": "row_selection", "strict": True, "schema": _SELECTOR_RESPONSE_SCHEMA},
+            },
+            "timeout": timeout,
+        }
+        if "openrouter.ai" in self.base_url:
+            extra_body: dict[str, Any] = {"usage": {"include": True}}
+            if self.reasoning_effort:
+                extra_body["reasoning"] = {"effort": self.reasoning_effort}
+            req["extra_body"] = extra_body
+        try:
+            resp = client.chat.completions.create(**req)
+        except (openai.APIError, TimeoutError, OSError) as exc:
+            _raise_api_error(exc)
+        cost = _usage_cost(resp, self.base_url)
+        with adapter.reading("row selector response"):
+            content = resp.choices[0].message.content if resp.choices else None
+        if not content:
+            raise errors.SystemFailed("row selector returned empty content", status=502, cost=cost)
+        try:
+            selected = _parse_selector_json(content, [len(it["candidates"]) for it in items])
+        except ValueError as exc:
+            raise errors.SystemFailed(str(exc), status=502, cost=cost) from exc
+        return adapter.Call(raw=selected, cost=cost)
+
+
+def _runner_up(W, idx: int, exclude: int) -> float:
+    s, e = W.indptr[idx], W.indptr[idx + 1]
+    if s == e:
+        return 0.0
+    cols = W.indices[s:e]
+    vals = W.data[s:e]
+    other = vals[cols != exclude]
+    return float(other.max()) if len(other) else 0.0
+
+
+def _comem_select_pairer(
+    embed_fn,
+    selector_adapter: RowSelector,
+    *,
+    top_k: int,
+    embed_threshold: float,
+    select_k: int,
+    select_margin: float,
+    select_batch_size: int,
+    batch_workers: int,
+    timeout: float,
+    judge_costs: list[adapter.Cost],
+    schema_nodes: dict[documents.Address, dict[str, Any]],
+) -> pairing.Pairer:
+    """Selective ComEM pairer: locks mutually confident `exact + embed` pairs, then asks `RowSelector`
+    (with the user's `rubric` and column descriptions) to pick from top-`select_k` candidates ONLY for
+    unmatched or low-margin rows, resolving collisions with exact integer Hungarian."""
+    ser = lambda r: pairing.serialize_row(r, max_chars=_EMBED_MAX_CHARS)
+
+    def _ask_chunk(chunk: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+        rec = scorer.ask(selector_adapter, list(chunk), timeout=timeout)
+        judge_costs.append(_cost_from_record(rec))
+        return rec["output"]
+
+    def _pair(pred: dict[Any, pairing.Row], gold: dict[Any, pairing.Row]) -> tuple[list[tuple[Any, Any]], list[int]]:
+        import numpy as np
+        import scipy.sparse as sp
+
+        if not pred or not gold:
+            return [], []
+        peeled, rem_p, rem_g = pairing.peel_exact_rows(pred, gold)
+        if not rem_p or not rem_g:
+            return peeled, []
+
+        pi = sorted(rem_p, key=lambda i: (rem_p[i].key, pairing.serialize_row(rem_p[i])))
+        gi = sorted(rem_g, key=lambda j: (rem_g[j].key, pairing.serialize_row(rem_g[j])))
+        p_rows = [rem_p[i] for i in pi]
+        g_rows = [rem_g[j] for j in gi]
+        n, m = len(p_rows), len(g_rows)
+        inexact: list[int] = []
+
+        W_exact = pairing.exact_weights(p_rows, g_rows, None, inexact)
+        W_emb = pairing.top_k_embed(embed_fn, k=top_k, threshold=0.0, serialize=ser)(p_rows, g_rows, None, inexact)
+        W_emb_cut = W_emb.copy()
+        if embed_threshold > 0.0 and W_emb_cut.nnz:
+            W_emb_cut.data[W_emb_cut.data < embed_threshold] = 0.0
+            W_emb_cut.eliminate_zeros()
+        W_fast = (W_exact + W_emb_cut).tocsr()
+        W_cand = (W_exact + W_emb).tocsr()
+
+        init_pairs, _, _ = matching.sparse_pairs(list(range(n)), list(range(m)), W_fast)
+        Wc_fast = W_fast.tocsc()
+        locked: list[tuple[int, int]] = []
+        locked_p: set[int] = set()
+        locked_g: set[int] = set()
+        for i, j in init_pairs:
+            w = float(W_fast[i, j])
+            if (w - _runner_up(W_fast, i, j) > select_margin) and (w - _runner_up(Wc_fast, j, i) > select_margin):
+                locked.append((i, j))
+                locked_p.add(i)
+                locked_g.add(j)
+
+        free_p = [i for i in range(n) if i not in locked_p]
+        free_g = [j for j in range(m) if j not in locked_g]
+        locked_out = [(pi[i], gi[j]) for i, j in locked]
+        if not free_p or not free_g:
+            return peeled + locked_out, inexact
+
+        # Collect column descriptions once for this array so the selector sees field semantics too.
+        col_descs: dict[str, str] = {}
+        sample_row = p_rows[free_p[0]]
+        if sample_row.address:
+            for a in sorted(sample_row.named, key=documents.show):
+                full = sample_row.address + a
+                ds = documents.descriptions(full, schema_nodes)
+                if ds:
+                    col_descs[documents.show(a) if a else "<item>"] = " > ".join(ds)
+
+        free_g_set = set(free_g)
+        g_pos = {j: pos for pos, j in enumerate(free_g)}
+        p_txt = {i: pairing.serialize_row(p_rows[i], max_chars=1500) for i in free_p}
+        g_txt = {j: pairing.serialize_row(g_rows[j], max_chars=1500) for j in free_g}
+
+        queries: list[dict[str, Any]] = []
+        query_meta: list[tuple[int, list[int]]] = []  # (local free_p idx, [global gold j per cid])
+        for fp_idx, i in enumerate(free_p):
+            s, e = W_cand.indptr[i], W_cand.indptr[i + 1]
+            scored = sorted(
+                ((float(W_cand.data[k]), int(W_cand.indices[k])) for k in range(s, e)
+                 if int(W_cand.indices[k]) in free_g_set),
+                reverse=True,
+            )
+            cands = [j for _, j in scored[:select_k]]
+            if len(free_g) <= select_k and len(cands) < len(free_g):
+                seen_c = set(cands)
+                cands.extend(j for j in free_g if j not in seen_c)
+            if not cands:
+                continue
+            item: dict[str, Any] = {
+                "id": 0,
+                "pred_row": p_txt[i],
+                "candidates": [{"cid": cid, "gold_row": g_txt[j]} for cid, j in enumerate(cands)],
+            }
+            if col_descs:
+                item["field_descriptions"] = col_descs
+            queries.append(item)
+            query_meta.append((fp_idx, cands))
+
+        if not queries:
+            return peeled + locked_out, inexact
+
+        chunks: list[list[dict[str, Any]]] = []
+        for start in range(0, len(queries), select_batch_size):
+            batch = []
+            for local_id, q in enumerate(queries[start:start + select_batch_size]):
+                batch.append({**q, "id": local_id})
+            chunks.append(batch)
+
+        if len(chunks) == 1 or batch_workers <= 1:
+            results = [r for ch in chunks for r in _ask_chunk(ch)]
+        else:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(batch_workers, len(chunks))) as pool:
+                results = [r for res in pool.map(_ask_chunk, chunks) for r in res]
+
+        rows_i: list[int] = []
+        cols_j: list[int] = []
+        vals_w: list[float] = []
+        for (fp_idx, cands), res in zip(query_meta, results, strict=True):
+            cid, second = res["cid"], res["second_cid"]
+            if cid is not None:
+                rows_i.append(fp_idx); cols_j.append(g_pos[cands[cid]]); vals_w.append(2.0)
+            if second is not None:
+                rows_i.append(fp_idx); cols_j.append(g_pos[cands[second]]); vals_w.append(1.0)
+
+        W_sel = sp.csr_matrix((vals_w, (rows_i, cols_j)), shape=(len(free_p), len(free_g)), dtype=np.float64)
+        sel_pairs, _, _ = matching.sparse_pairs([pi[i] for i in free_p], [gi[j] for j in free_g], W_sel)
+        if len(free_g) > select_k:
+            inexact.append(max(n, m))
+        return peeled + locked_out + sel_pairs, inexact
+
+    return _pair
+
+
 @dataclasses.dataclass(frozen=True)
 class LLMMatching(FieldMatching):
     """Field matching with an LLM binary leaf judge (via `omni_bench_core.scorer.ask`) and a hybrid exact +
@@ -576,7 +854,9 @@ class LLMMatching(FieldMatching):
     - Identical rows are peeled in `O(N + M)` before calling the embedder;
     - `align='embed'` (default) aligns remaining rows via `exact_weights + top_k_embed` (`O(N + M)` embed
       calls, zero LLM calls during alignment), then judges non-exact aligned leaves with the LLM and un-pairs
-      any unordered row where every leaf failed; and
+      any unordered row where every leaf failed;
+    - `align='select'` locks mutually confident `exact + embed` pairs and invokes a rubric-aware ComEM
+      listwise selector (`RowSelector`) only on unmatched or low-margin rows; and
     - `align='exact'` keeps canonical row alignment and uses the LLM judge on aligned leaves only."""
 
     name: ClassVar[str] = "llm_matching"
@@ -591,6 +871,9 @@ class LLMMatching(FieldMatching):
     align: str = "embed"
     top_k: int = 15
     embed_threshold: float = 0.55
+    select_k: int = 5
+    select_margin: float = 0.25
+    select_batch_size: int = 8
     leaf_batch_size: int = 20
     batch_workers: int = 4
     reasoning_effort: str | None = "low"
@@ -598,12 +881,18 @@ class LLMMatching(FieldMatching):
     judge: adapter.Adapter | None = None
 
     def __post_init__(self) -> None:
-        if self.align not in ("embed", "exact"):
-            raise ValueError(f"align must be 'embed' or 'exact', got {self.align!r}")
-        if self.align == "embed" and not self.embed_model:
-            raise ValueError("align='embed' requires embed_model; pass embed_model or use align='exact'")
+        if self.align not in ("embed", "select", "exact"):
+            raise ValueError(f"align must be 'embed', 'select', or 'exact', got {self.align!r}")
+        if self.align != "exact" and not self.embed_model:
+            raise ValueError(f"align={self.align!r} requires embed_model; pass embed_model or use align='exact'")
         if self.top_k < 1:
             raise ValueError(f"top_k must be at least 1, got {self.top_k!r}")
+        if self.select_k < 1:
+            raise ValueError(f"select_k must be at least 1, got {self.select_k!r}")
+        if self.select_margin < 0.0:
+            raise ValueError(f"select_margin must be non-negative, got {self.select_margin!r}")
+        if self.select_batch_size < 1:
+            raise ValueError(f"select_batch_size must be at least 1, got {self.select_batch_size!r}")
         if not 0.0 <= self.embed_threshold <= 1.0:
             raise ValueError(f"embed_threshold must be in [0, 1], got {self.embed_threshold!r}")
         if self.leaf_batch_size < 1:
@@ -622,14 +911,25 @@ class LLMMatching(FieldMatching):
             reasoning_effort=self.reasoning_effort,
         )
 
+    def selector_adapter(self) -> RowSelector:
+        """The ComEM listwise selector adapter used by `align='select'`, sharing the user's `rubric`."""
+        return RowSelector(
+            model=self.model,
+            rubric=self.rubric,
+            base_url=self.base_url,
+            reasoning_effort=self.reasoning_effort,
+        )
+
     def embedder_adapter(self) -> RowEmbedder:
         assert self.embed_model is not None
         return RowEmbedder(model=self.embed_model, base_url=self.base_url)
 
     def _check_keys(self) -> None:
         missing = list(self.judge_adapter().missing_keys())
-        if self.align == "embed":
+        if self.align != "exact":
             missing += [k for k in self.embedder_adapter().missing_keys() if k not in missing]
+        if self.align == "select":
+            missing += [k for k in self.selector_adapter().missing_keys() if k not in missing]
         if missing:
             raise PermissionError(f"{self.name} requires {', '.join(missing)} in the environment")
 
@@ -641,11 +941,28 @@ class LLMMatching(FieldMatching):
             matchers.dedup(matchers.batched(ask, self.leaf_batch_size, max_workers=self.batch_workers)),
         )
 
-    def aligner(self, *, _costs: list[adapter.Cost] | None = None) -> pairing.Pairer:
+    def aligner(self, *, _costs: list[adapter.Cost] | None = None,
+                _judge_costs: list[adapter.Cost] | None = None,
+                _schema_nodes: dict[documents.Address, dict[str, Any]] | None = None) -> pairing.Pairer:
         if self.align == "exact":
             return pairing.pair_exact
         costs = _costs if _costs is not None else []
         embed_fn = _ask_embedder(self.embedder_adapter(), self.timeout, costs)
+        if self.align == "select":
+            j_costs = _judge_costs if _judge_costs is not None else []
+            return _comem_select_pairer(
+                embed_fn,
+                self.selector_adapter(),
+                top_k=self.top_k,
+                embed_threshold=self.embed_threshold,
+                select_k=self.select_k,
+                select_margin=self.select_margin,
+                select_batch_size=self.select_batch_size,
+                batch_workers=self.batch_workers,
+                timeout=self.timeout,
+                judge_costs=j_costs,
+                schema_nodes=_schema_nodes or {},
+            )
         hybrid = pairing.add(
             pairing.exact_weights,
             pairing.top_k_embed(
@@ -662,10 +979,12 @@ class LLMMatching(FieldMatching):
         self._check_keys()
         judge_costs: list[adapter.Cost] = []
         embed_costs: list[adapter.Cost] = []
+        schema_nodes = (documents.schema_map(documents.resolve_refs(schema))
+                        if self.align == "select" and isinstance(schema, dict) else {})
         got = compare.score(
             pred, gold_doc, schema, order_matters=order_matters, verdicts=verdicts,
             matcher=self.matcher(_costs=judge_costs),
-            aligner=self.aligner(_costs=embed_costs),
+            aligner=self.aligner(_costs=embed_costs, _judge_costs=judge_costs, _schema_nodes=schema_nodes),
         )
         return {**got, **_cost_fields(judge_costs, embed_costs)}
 

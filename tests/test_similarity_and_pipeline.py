@@ -711,3 +711,88 @@ def test_serialize_row_water_fills_budget_across_fields():
     leaves1 = documents.flatten({"r": [{"body": "z" * 5000}]})
     row1 = pairing._extract_rows_at(leaves1, ((documents.KEY, "r"),), frozenset())[0]
     assert len(pairing.serialize_row(row1, max_chars=200)) == 200
+
+
+def test_comem_select_aligner_locks_confident_rows_and_uses_rubric(monkeypatch):
+    # 1. Selector JSON parser checks
+    got = fm_mod._parse_selector_json(
+        json.dumps({"selected": [
+            {"id": 1, "cid": None, "second_cid": None, "reason": "no match"},
+            {"id": 0, "cid": 1, "second_cid": 0, "reason": "matches account"},
+        ]}),
+        [2, 2],
+    )
+    assert got == [{"cid": 1, "second_cid": 0, "reason": "matches account"},
+                   {"cid": None, "second_cid": None, "reason": "no match"}]
+    with pytest.raises(ValueError, match="invalid cid"):
+        fm_mod._parse_selector_json(
+            json.dumps({"selected": [{"id": 0, "cid": 3, "second_cid": None, "reason": "bad"}]}),
+            [2],
+        )
+
+    # 2. End-to-end: row 0 is mutually confident (locked, never sent to selector); rows 1 & 2 are tied and
+    #    both pick cid=0 with a distinct second_cid so Hungarian resolves the collision cleanly using rubric.
+    selector_prompts: list[str] = []
+    selector_items: list[dict] = []
+
+    class FakeSelectClient:
+        class embeddings:
+            @staticmethod
+            def create(*, model, input, timeout):
+                data = []
+                for idx, txt in enumerate(input):
+                    # Confident row sits on axis 0; ambiguous rows both sit on axis 1 (tied cosine 1.0!).
+                    vec = [1.0, 0.0] if "CONFIDENT" in txt else [0.0, 1.0]
+                    data.append(SimpleNamespace(index=idx, embedding=vec))
+                return SimpleNamespace(data=data, usage=SimpleNamespace(prompt_tokens=10, cost=0.0001))
+
+        class chat:
+            class completions:
+                @staticmethod
+                def create(**req):
+                    sys_prompt = req["messages"][0]["content"]
+                    items = json.loads(req["messages"][1]["content"])
+                    if "candidates" in items[0]:
+                        selector_prompts.append(sys_prompt)
+                        selector_items.extend(items)
+                        selected = []
+                        for it in items:
+                            # Match by account id (`ACC-1` / `ACC-2`) per custom rubric, with collision on second_cid.
+                            target = "ACC-1" if "ACC-1" in it["pred_row"] else "ACC-2"
+                            best = next(c["cid"] for c in it["candidates"] if target in c["gold_row"])
+                            other = next(c["cid"] for c in it["candidates"] if c["cid"] != best)
+                            selected.append({"id": it["id"], "cid": best, "second_cid": other, "reason": "same account"})
+                        content = json.dumps({"selected": selected})
+                    else:
+                        verdicts = [{"id": it["id"], "match": True, "reason": "ok"} for it in items]
+                        content = json.dumps({"verdicts": verdicts})
+                    return SimpleNamespace(
+                        choices=[SimpleNamespace(message=SimpleNamespace(content=content))],
+                        usage=SimpleNamespace(prompt_tokens=50, completion_tokens=15, cost=0.0002),
+                    )
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-test-fake")
+    monkeypatch.setattr(fm_mod, "_openai_client", lambda base_url: FakeSelectClient())
+    schema = {"type": "object", "properties": {"rows": {"type": "array", "items": {"type": "object", "properties": {
+        "acct": {"type": "string", "description": "Account identifier"},
+        "note": {"type": "string", "description": "Free-form memo"},
+    }}}}}
+    gold = {"rows": [
+        {"acct": "CONFIDENT-0", "note": "exact"},
+        {"acct": "ACC-1", "note": "memo alpha"},
+        {"acct": "ACC-2", "note": "memo beta"},
+    ]}
+    pred = {"rows": [
+        {"acct": "CONFIDENT-0", "note": "exact-typo"},
+        {"acct": "ACC-2", "note": "memo alpha"},
+        {"acct": "ACC-1", "note": "memo beta"},
+    ]}
+    custom_rubric = "CUSTOM ACCOUNT RUBRIC: match strictly by acct."
+    lm = LLMMatching(align="select", rubric=custom_rubric, select_k=5, select_margin=0.25)
+    got = lm.score(pred, Gold(gold, schema))
+    assert got.result["accuracy"] == 1.0 and got.result["matched_rows"] == 3
+    # Confident row was locked and never sent to selector; only the 2 tied rows went to RowSelector!
+    assert len(selector_items) == 2
+    assert all("CONFIDENT-0" not in it["pred_row"] for it in selector_items)
+    assert custom_rubric in selector_prompts[0]
+    assert selector_items[0]["field_descriptions"]["acct"] == "Account identifier"

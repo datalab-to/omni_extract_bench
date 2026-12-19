@@ -39,6 +39,7 @@ class Row(NamedTuple):
     arrays: dict[Address, dict[Hashable, "Row"]]
     key: tuple = ()
     raw: Leaves | None = None
+    address: Address = ()
 
     def is_object(self) -> bool:
         """True if the element is an object (has named children), not a plain value or an array. Only
@@ -63,7 +64,7 @@ class Row(NamedTuple):
         arrays = {array_path: {i: cls.at(sub, address + array_path + ((INDEX, i),), ordered)
                                for i, sub in rows.items()}
                   for array_path, rows in grouped.items()}
-        return cls(named, arrays, _content_key(named, arrays), raw)
+        return cls(named, arrays, _content_key(named, arrays), raw, address)
 
 
 def _raw(row: Row) -> Leaves:
