@@ -251,6 +251,43 @@ Worked examples:
 
 Keep `reason` concise (3 to 10 words). Return JSON matching the schema with one verdict per input `id`."""
 
+_RUBRIC_SUFFIXES = (".md", ".txt", ".prompt")
+
+
+def _load_rubric(value: Any) -> str:
+    """Resolves a rubric from inline text or a `.md`/`.txt`/`.prompt` file path (`str` or `Path`), returning
+    plain non-empty text so `options()` and cache keys always reflect the exact rubric contents."""
+    if not isinstance(value, (str, Path)):
+        raise ValueError(f"rubric must be a non-empty string or file path, got {type(value).__name__}")
+    if isinstance(value, Path):
+        p = value.expanduser()
+        if not p.is_file():
+            raise ValueError(f"rubric file {value} does not exist or is not a file")
+        text = p.read_text(encoding="utf-8-sig").strip()
+        if not text:
+            raise ValueError(f"rubric file {value} is empty")
+        return text
+    if not value.strip():
+        raise ValueError("rubric must be a non-empty string or file path")
+    if "\n" not in value:
+        stripped = value.strip()
+        p = Path(stripped).expanduser()
+        if p.is_file():
+            text = p.read_text(encoding="utf-8-sig").strip()
+            if not text:
+                raise ValueError(f"rubric file {stripped!r} is empty")
+            return text
+        looks_like_path = (
+            stripped.lower().endswith(_RUBRIC_SUFFIXES)
+            or stripped.startswith(("/", "./", "../", "~/"))
+        )
+        if looks_like_path:
+            raise ValueError(
+                f"rubric path {stripped!r} does not exist; pass an existing .md/.txt file or inline rubric text"
+            )
+    return value
+
+
 _JUDGE_RESPONSE_SCHEMA = {
     "type": "object",
     "properties": {
@@ -400,9 +437,12 @@ class LLMJudge(adapter.Adapter[Sequence[dict[str, Any]]]):
     backoff: ClassVar[tuple[float, ...]] = (2.0, 5.0, 15.0)
 
     model: str = DEFAULT_LLM_MODEL
-    rubric: str = DEFAULT_RUBRIC
+    rubric: str | Path = DEFAULT_RUBRIC
     base_url: str = DEFAULT_LLM_BASE_URL
     reasoning_effort: str | None = "low"
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "rubric", _load_rubric(self.rubric))
 
     def missing_keys(self) -> list[str]:
         env = _required_key_env(self.base_url)
@@ -612,7 +652,7 @@ class LLMMatching(FieldMatching):
     cache: ClassVar[bool] = True
 
     model: str = DEFAULT_LLM_MODEL
-    rubric: str = DEFAULT_RUBRIC
+    rubric: str | Path = DEFAULT_RUBRIC
     base_url: str = DEFAULT_LLM_BASE_URL
     embed_model: str | None = DEFAULT_EMBED_MODEL
     align: str = "embed"
@@ -627,8 +667,7 @@ class LLMMatching(FieldMatching):
     def __post_init__(self) -> None:
         if not isinstance(self.model, str) or not self.model:
             raise ValueError(f"model must be a non-empty string, got {self.model!r}")
-        if not isinstance(self.rubric, str) or not self.rubric:
-            raise ValueError("rubric must be a non-empty string")
+        object.__setattr__(self, "rubric", _load_rubric(self.rubric))
         if not isinstance(self.base_url, str) or not self.base_url:
             raise ValueError(f"base_url must be a non-empty string, got {self.base_url!r}")
         if self.embed_model is not None and (not isinstance(self.embed_model, str) or not self.embed_model):

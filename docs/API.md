@@ -164,8 +164,8 @@ For custom binary similarity functions and decoupled row alignment on dense tabl
   - `LLMMatching(model="openai/gpt-6-luna", rubric=DEFAULT_RUBRIC, base_url="https://openrouter.ai/api/v1", embed_model="openai/text-embedding-3-small", align="embed", top_k=15, embed_threshold=0.55, leaf_batch_size=20, batch_workers=4, reasoning_effort="low", timeout=120.0, judge=None)`
     (uses `omni_bench_core.scorer.ask` with `LLMJudge` / `RowEmbedder` adapters, reads `OPENROUTER_API_KEY`
     for OpenRouter or `OPENAI_API_KEY` for other `base_url`s, tracks original-grading USD when reported by
-    the provider plus token counts across cache hits, and accepts any custom `rubric` string or `judge`
-    adapter).
+    the provider plus token counts across cache hits, and accepts any inline `rubric` string, `.md`/`.txt`
+    rubric file path, or custom `judge` adapter).
 
 [`METRIC_SPEC.md`](./METRIC_SPEC.md) is the full specification.
 

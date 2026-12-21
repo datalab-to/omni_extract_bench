@@ -649,15 +649,31 @@ def test_llm_matching_verdict_parser_cost_rubric_and_cli(tmp_path, capsys, monke
     assert judge_payloads[0][0] == custom_rubric
     assert all(it["description"] == "Schedule of investments > Legal company name" for it in judge_payloads[0][1])
 
-    # `oeb score --scorer llm_matching` returns cost fields too.
+    # `oeb score --scorer llm_matching` returns cost fields too, and rubric accepts a .md/.txt file path.
+    rubric_file = tmp_path / "custom_rubric.md"
+    rubric_file.write_text("FILE RUBRIC: follow description strictly.\n", encoding="utf-8")
+    assert LLMMatching(rubric=rubric_file).rubric == "FILE RUBRIC: follow description strictly."
+    assert LLMMatching(rubric=str(rubric_file)).rubric == "FILE RUBRIC: follow description strictly."
+    assert LLMJudge(rubric=rubric_file).rubric == "FILE RUBRIC: follow description strictly."
+    with pytest.raises(ValueError, match="does not exist"):
+        LLMMatching(rubric=tmp_path / "missing.md")
+    with pytest.raises(ValueError, match="does not exist"):
+        LLMMatching(rubric="nonexistent/rubric.md")
+    empty_rubric = tmp_path / "empty.txt"
+    empty_rubric.write_text("   \n", encoding="utf-8")
+    with pytest.raises(ValueError, match="empty"):
+        LLMMatching(rubric=empty_rubric)
+
     (tmp_path / "p.json").write_text(json.dumps(pred))
     (tmp_path / "g.json").write_text(json.dumps(gold))
     (tmp_path / "s.json").write_text(json.dumps(schema))
     code, out, _ = oeb(capsys, "score", "--pred", str(tmp_path / "p.json"), "--gold", str(tmp_path / "g.json"),
-                       "--schema", str(tmp_path / "s.json"), "--scorer", "llm_matching")
+                       "--schema", str(tmp_path / "s.json"), "--scorer", "llm_matching",
+                       "--scorer-options", json.dumps({"rubric": str(rubric_file)}))
     assert code == 0
     cli_out = json.loads(out)
     assert cli_out["accuracy"] == 1.0 and cli_out["judge_usd"] == pytest.approx(0.00025)
+    assert judge_payloads[-1][0] == "FILE RUBRIC: follow description strictly."
 
     # Missing key raises PermissionError upfront, strictly matching base_url (OPENAI_API_KEY does not satisfy OpenRouter).
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
