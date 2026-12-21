@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The scoring code stands alone, and `canon_key` has one definition. It checks that:
 
-  * scoring reaches only `documents`, `pairing`, `matching`, `values` and `recognise`, and `field_matching.py`
+  * scoring reaches only `documents`, `pairing`, `matching`, `matchers`, `values` and `recognise`, and `field_matching.py`
     is the one file that imports outside the package;
   * there is one scorer: no other module is named for grading or defines a score; and
   * `canon_key` is defined in one place, because two definitions of "are these equal" eventually disagree.
@@ -18,7 +18,7 @@ _sys.path.insert(0, str(_ROOT))
 
 PKG = _ROOT / "omni_extract_bench"
 FM = PKG / "scorers" / "field_matching"   # the one scorer: imports inside it resolve here
-SCORING_PATH = {"matching", "values", "recognise", "documents", "pairing"}
+SCORING_PATH = {"matching", "matchers", "values", "recognise", "documents", "pairing"}
 BRIDGE = "field_matching"   # the scorer as an omni-bench-core `Scorer`: the one file allowed to import outside
 FAILS = []
 

@@ -32,7 +32,7 @@ A config has every key written out, and nothing has a default:
 
 - `dataset`: a folder, or `hf://datasets/<org>/<name>[@<revision>]`;
 - `manifest`: a manifest inside the dataset;
-- `scorers`: `field_matching: {}`;
+- `scorers`: `field_matching: {}` (also available: `fuzzy_matching`, `llm_matching`);
 - `rows`: `sample` N evenly spaced, `limit` the first N (0 for every document), or `only` these ids;
 - `timeout`: seconds each document may take;
 - `workers`: documents in flight at once, 0 for the system's default; and
@@ -93,6 +93,8 @@ In Python, `b.run(system, out="runs", resume="<run>", retry_failed=True)`.
 oeb grade runs/<run>                                # the dataset and manifest its settings.json names
 oeb grade mine/ --dataset my-dataset/               # your own predictions/<doc_id>.json
 oeb grade runs/<run> --partial                      # an unfinished run: what's missing counts as failed
+oeb grade runs/<run> --scorer field_matching fuzzy_matching --scorer-options '{"fuzzy_matching": {"threshold": 0.85}}'
+oeb grade runs/<run> --scorer llm_matching --scorer-options '{"model": "openai/gpt-6-luna"}'
 oeb check --dataset my-dataset/                     # is it a dataset oeb can run? no call
 ```
 
@@ -119,19 +121,23 @@ documents take about 7 to 8 minutes of CPU, spread over up to 8 processes. Each 
 
 ```python
 from omni_extract_bench import score
+from omni_extract_bench.scorers.field_matching import matchers, pairing
 
 score(
   pred,                          # the prediction, a dict
   gold,                          # the ground truth, a dict
   schema,                        # the JSON Schema the prediction was made against
   order_matters=(),              # arrays where position is part of the answer, e.g. ["steps"]; True for all
-  verdicts=False,                # also return one verdict per address
+  verdicts=False,                # also return one verdict per address (with optional `note`)
   absent=values.states_nothing,  # values that get no address: null, "", [], {}
+  matcher=matchers.exact,        # binary batch leaf predicate: Sequence[LeafPair] -> Sequence[bool | Decision]
+  aligner=pairing.pair_exact,    # row pairer for unordered arrays (e.g. pairing.pair_pipeline(...))
 )
 ```
 
 ```bash
-oeb score --pred pred.json --gold gold.json --schema schema.json [--details] [--order-matters [ARRAY ...]]
+oeb score --pred pred.json --gold gold.json --schema schema.json [--details] [--order-matters [ARRAY ...]] \
+  [--scorer field_matching|fuzzy_matching|llm_matching] [--scorer-options JSON]
 ```
 
 `--details` is `verdicts=True`; `--order-matters` given bare is every array. `absent` has no flag. The result goes
@@ -140,6 +146,28 @@ to stdout, so `oeb score ... | jq .accuracy` is one pipe.
 `absent=lambda v: False` makes `null`, `""`, `[]` and `{}` values the prediction must reproduce. Scores under
 different `absent`s aren't comparable, since the number of addresses changes. `values` is
 `omni_extract_bench.scorers.field_matching.values`.
+
+For custom binary similarity functions and decoupled row alignment on dense tables:
+
+- `matchers`: compose binary leaf predicates with `exact`, `fuzzy`, `any_of`, `dedup`, and
+  `batched(..., max_workers=...)`;
+- `pairing.pair_pipeline(stage=exact_weights, peel_exact=True)`: runs a sparse-weight stage
+  (`exact_weights`, `top_k_embed`, `column_sim`, or their sum via `add(...)`) after `O(N + M)` exact-row
+  peeling and solves with exact Hungarian (note that `top_k_embed` marks `matching_exact=False` whenever
+  candidate pruning drops a positive cosine edge);
+- `compare.align_document(...) -> Aligned` and `compare.score_aligned(aligned, decisions, ...)`: two-phase
+  split of `score` at the alignment/judging boundary for cross-document batching (e.g. `Scorer.score_all`),
+  corpus deduplication, or cost preview outside the scorer; and
+- built-in diagnostic `omni-bench-core` scorers beside reference `FieldMatching` (never comparable to
+  `field_matching` scores):
+  - `FuzzyMatching(threshold=0.85, metric="ratio", align="fuzzy", text_only=True, same_digits=True, min_length=10)`
+    (OCR-tolerance diagnostic; requires `omni-extract-bench[fuzzy]` for deterministic `rapidfuzz` scores); and
+  - `LLMMatching(model="openai/gpt-6-luna", rubric=None, scale="binary", min_score=4, base_url="https://openrouter.ai/api/v1", embed_model="openai/text-embedding-3-small", align="embed", top_k=15, embed_threshold=0.55, leaf_batch_size=20, batch_workers=4, reasoning_effort="low", timeout=120.0)`
+    (uses `omni_bench_core.scorer.ask` with `LLMJudge` / `RowEmbedder` adapters, reads `OPENROUTER_API_KEY`
+    for OpenRouter or `OPENAI_API_KEY` for other `base_url`s, tracks original-grading USD when reported by
+    the provider plus token counts across cache hits, supports `scale="1-5"` snapped to binary at `min_score`
+    with `[score/5]` recorded in `Verdict.note`, accepts any inline `rubric` string or `.md`/`.txt` rubric
+    file path, and lets subclasses override `judge_adapter()` for a custom judge adapter).
 
 [`METRIC_SPEC.md`](./METRIC_SPEC.md) is the full specification.
 
@@ -341,7 +369,8 @@ A scorer may also write `prediction(output)`, which reads what it needs of a pre
 prediction that isn't a JSON object.
 
 Scorers aren't part of a run's question, so `grade` adds a `keys_found/` folder beside `field_matching/` in the
-runs you already have. The `oeb` command grades with field matching only. omni-bench-core's
+runs you already have. The `oeb` command registers `field_matching`, `fuzzy_matching`, and `llm_matching`
+(`--scorer` on `oeb grade` and `oeb score`, or under `scorers:` in a config). omni-bench-core's
 [overview](https://github.com/datalab-to/omni-bench-core/blob/main/OVERVIEW.md#scorer) explains scorers.
 
 ## What a run writes

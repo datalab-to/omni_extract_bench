@@ -24,9 +24,9 @@ out which predicted row goes with which gold row; renumber, and scoring is set a
 
 ## 2. Comparing one value
 
-Deterministic and type-directed. No model participates. `canon_key` in
-`omni_extract_bench/scorers/field_matching/values.py` is the single comparison rule, used by leaf scoring and row
-pairing alike, so the two cannot disagree.
+In default `field_matching`, comparison is deterministic and type-directed: no model participates (see §10
+for opt-in diagnostic scorers). `canon_key` in `omni_extract_bench/scorers/field_matching/values.py` is the
+single comparison rule, used by leaf scoring and row pairing alike, so the two cannot disagree.
 
 | gold type | rule |
 | --- | --- |
@@ -189,9 +189,11 @@ change this, and nothing here licenses the ground truth to normalise.
 
 ### 5.2 Only what was asked is scored
 
-**The scorer enforces nothing the model was not shown.** No rule may read a field's name,
-description or position to decide how to compare its value; the comparison depends on the value
-alone. Otherwise the benchmark would score a question it never asked.
+**Default `field_matching` enforces nothing the model was not shown.** No rule in the reference scorer may
+read a field's name, description or position to decide how to compare its value; the comparison depends on
+the value alone. Otherwise the reference benchmark would score a question it never asked. (The opt-in
+`LLMMatching` diagnostic scorer deliberately reads schema descriptions so its rubric can enforce field-level
+rules; see §10.)
 
 ### 5.3 Where the fold is lenient on purpose, and what that costs
 
@@ -261,11 +263,31 @@ Each is enforced by `tests/test_metric_properties.py` unless noted.
 
 P1 identity and P12 omission follow from P16; P4 is P16 restated.
 
-## 10. Deliberate non-goals
+## 10. Deliberate non-goals (default `field_matching`)
 
-No partial credit for strings, no per-field or per-vendor modes, no model in the comparison
-loop, no confidence weighting. Each would make two runs of the same scorer on the same data
-answer differently, or would require reading the field to decide how to compare it (§5.2).
+Default `field_matching` (`score(pred, gold, schema)` with no `matcher` or `aligner` overrides) has no
+partial credit for strings, no per-field or per-vendor modes, no model in the comparison loop, and no
+confidence weighting. Each would make two runs of the reference scorer on the same data answer differently,
+or would require reading the field to decide how to compare it (§5.2).
+
+Opt-in diagnostic similarity modes (`score(..., matcher=..., aligner=...)`, `FuzzyMatching`, and
+`LLMMatching`) sit beside the reference scorer and write to their own `<scorer>-<hash>/` folders so scores
+under different similarity rules are never mixed with default `field_matching`. `field_matching` remains the
+sole reference leaderboard metric; diagnostic scores are not comparable to `field_matching` scores.
+
+What each opt-in mode keeps and what it gives up:
+
+- leaf decisions remain strictly binary (no partial credit), and zero-match unordered rows are always
+  un-paired so §3.3's "one matching value" bar still holds under decoupled alignment;
+- `FuzzyMatching` is an OCR-tolerance diagnostic only: edit distance can still pass semantic flips (such as
+  polarity, currency, or AM/PM changes in multi-word text), and `align="fuzzy"` prices flat columns at each
+  depth rather than fuzzy-matching nested arrays during outer-row pairing;
+- `LLMMatching` intentionally gives up determinism, §5.2 field-description blindness (it passes schema
+  descriptions to the judge so the rubric can follow them), and P8/P14 optimality under decoupled embedding
+  alignment; and
+- `matching_exact` reports `false` whenever an aligner prunes candidate edges (via `top_k` or `threshold`) or
+  falls back to greedy. P8 (optimality) and P14 (pairing/scoring agreement) apply strictly to default exact
+  matching and to coupled integer-weight aligners without candidate pruning.
 
 ## 11. Reading a score
 

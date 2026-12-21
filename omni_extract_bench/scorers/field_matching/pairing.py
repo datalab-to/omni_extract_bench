@@ -1,16 +1,22 @@
 """Pairing rows: which predicted row goes with which gold row, so every value has the same address on both
 sides.
 
-- `align`: renumbers the prediction's rows to match the gold's;
-- `_best_pairing`: chooses the pairs, with the solver in `matching.py`; and
-- `_worth_if_paired`: prices one candidate pair, pairing again one level down for nested arrays."""
+- `align`: renumbers the prediction's rows to match the gold's, outside in by array depth;
+- `pair_exact`: the default exact-equality pairer (sparse `P @ G.T`, recursive for nested arrays); and
+- `pair_pipeline`: composable alignment for fuzzy and embedding matchers:
+  exact-row peeling -> sparse-weight stage (`exact_weights`, `top_k_embed`, `column_sim`, `add`) ->
+  sparse Hungarian solve."""
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Hashable
+from collections.abc import Callable, Hashable, Sequence
 from itertools import chain
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
+import numpy as np
+import scipy.sparse as sp
+
+from . import matchers
 from . import matching as OM
 from . import values
 from .documents import INDEX, KEY, Address, Leaves, _find_arrays, node_key
@@ -20,17 +26,19 @@ from .documents import flatten, show  # noqa: F401 -- the examples in the docstr
 class Row(NamedTuple):
     """One element of an array, split by how its values are reached.
 
-    - `named`: values reached by key (`issuer`), which the schema names the same on both sides, so they
-      compare by lookup; and
+    - `named`: canonicalised values reached by key (`issuer`), which the schema names the same on both
+      sides, so they compare by lookup;
     - `arrays`: nested arrays, whose elements are reached by position, so they must be paired first
-      (`_worth_if_paired`).
+      (`_worth_if_paired`); and
+    - `raw`: the original un-canonicalised values for `named`, used by fuzzy and embedding aligners.
 
     An array the caller calls `ordered` goes in `named` with its indices, since its positions already
     mean the same thing on both sides."""
 
     named: Leaves
     arrays: dict[Address, dict[Hashable, "Row"]]
-    key: tuple = ()
+    key: tuple
+    raw: Leaves
 
     def is_object(self) -> bool:
         """True if the element is an object (has named children), not a plain value or an array. Only
@@ -43,17 +51,19 @@ class Row(NamedTuple):
         """The row at `address`, with each value sorted into `named` or `arrays` and canonicalised once
         here."""
         named: Leaves = {}
+        raw: Leaves = {}
         grouped: dict[Address, dict[Hashable, Leaves]] = {}
         for a, v in leaves.items():
             cut = next((i for i, s in enumerate(a) if s[0] == INDEX), None)
             if cut is None or (ordered and node_key(address + a[:cut]) in ordered):
                 named[a] = values.canon_key(v)
+                raw[a] = v
             else:
                 grouped.setdefault(a[:cut], {}).setdefault(a[cut][1], {})[a[cut + 1:]] = v
         arrays = {array_path: {i: cls.at(sub, address + array_path + ((INDEX, i),), ordered)
                                for i, sub in rows.items()}
                   for array_path, rows in grouped.items()}
-        return cls(named, arrays, _content_key(named, arrays))
+        return cls(named, arrays, _content_key(named, arrays), raw)
 
 
 def _content_key(named: Leaves, arrays: dict) -> tuple:
@@ -139,6 +149,56 @@ MIN_VECTOR_CELLS = 16 * 16
 MAX_VECTOR_CELLS = 64 * 10**6
 
 
+def _named_overlap_csr(pred_rows: Sequence[Row], gold_rows: Sequence[Row],
+                       *, include_shared: bool = False):
+    """Sparse `(N, M)` matrix of canonical `(address, value)` matches (and optionally shared-address counts)."""
+    n, m = len(pred_rows), len(gold_rows)
+    vals: dict = {}
+    addrs: dict = {}
+
+    def columns(rows):
+        vptr, vidx, aptr, aidx = [0], [], [0], []
+        for r in rows:
+            for a, v in r.named.items():
+                item = (a, v)
+                j = vals.get(item)
+                if j is None:
+                    j = vals[item] = len(vals)
+                vidx.append(j)
+                if include_shared:
+                    k = addrs.get(a)
+                    if k is None:
+                        k = addrs[a] = len(addrs)
+                    aidx.append(k)
+            vptr.append(len(vidx))
+            if include_shared:
+                aptr.append(len(aidx))
+        return (vptr, vidx), (aptr, aidx)
+
+    pv, pa = columns(pred_rows)
+    gv, ga = columns(gold_rows)
+
+    def csr(built, rows, width):
+        ptr, idx = built
+        return sp.csr_matrix((np.ones(len(idx), np.int32), np.array(idx, np.int32),
+                              np.array(ptr, np.int64)), shape=(rows, width))
+
+    matched_sp = (csr(pv, n, len(vals)) @ csr(gv, m, len(vals)).T).tocsr()
+    matched_sp.eliminate_zeros()
+    if not include_shared:
+        return matched_sp.astype(np.float64)
+    shared_sp = (csr(pa, n, len(addrs)) @ csr(ga, m, len(addrs)).T).tocsr()
+    return matched_sp, shared_sp
+
+
+def _shared_nested_paths(pred_rows: Sequence[Row], gold_rows: Sequence[Row]):
+    """Non-empty nested array paths per row, and the paths present on both sides."""
+    deep_p = {i: {a for a, sub in r.arrays.items() if sub} for i, r in enumerate(pred_rows)}
+    deep_g = {j: {a for a, sub in r.arrays.items() if sub} for j, r in enumerate(gold_rows)}
+    shared = (set().union(*deep_p.values()) & set().union(*deep_g.values())) if deep_p and deep_g else set()
+    return deep_p, deep_g, shared
+
+
 def _pair_weights(pred: dict[Hashable, Row], gold: dict[Hashable, Row],
                   pi: list, gi: list, scale: int, inexact: list | None):
     """Every pair's weight at once, as two sparse matrix products, or None to price pairs one at a time.
@@ -150,50 +210,13 @@ def _pair_weights(pred: dict[Hashable, Row], gold: dict[Hashable, Row],
     n, m = len(pi), len(gi)
     if n * m < MIN_VECTOR_CELLS:
         return None
-
-    import numpy as np
-    import scipy.sparse as sp
-
-    values: dict = {}
-    addresses: dict = {}
-
-    def columns(keys, rows):
-        """Column indices per row, for the (address, value) and address vocabularies."""
-        vptr, vidx, aptr, aidx = [0], [], [0], []
-        for k in keys:
-            for a, v in rows[k].named.items():
-                item = (a, v)
-                j = values.get(item)
-                if j is None:
-                    j = values[item] = len(values)
-                vidx.append(j)
-                j = addresses.get(a)
-                if j is None:
-                    j = addresses[a] = len(addresses)
-                aidx.append(j)
-            vptr.append(len(vidx))
-            aptr.append(len(aidx))
-        return (vptr, vidx), (aptr, aidx)
-
+    p_rows, g_rows = [pred[k] for k in pi], [gold[k] for k in gi]
     try:
-        pv, pa = columns(pi, pred)
-        gv, ga = columns(gi, gold)
+        matched_sp, shared_sp = _named_overlap_csr(p_rows, g_rows, include_shared=True)
     except TypeError:
         return None
 
-    def csr(built, rows, width):
-        ptr, idx = built
-        return sp.csr_matrix((np.ones(len(idx), np.int32), np.array(idx, np.int32),
-                              np.array(ptr, np.int64)), shape=(rows, width))
-
-    matched_sp = (csr(pv, n, len(values)) @ csr(gv, m, len(values)).T).tocsr()
-    shared_sp = (csr(pa, n, len(addresses)) @ csr(ga, m, len(addresses)).T).tocsr()
-    matched_sp.eliminate_zeros()
-
-    deep_p = {i: {a for a, sub in pred[k].arrays.items() if sub} for i, k in enumerate(pi)}
-    deep_g = {j: {a for a, sub in gold[k].arrays.items() if sub} for j, k in enumerate(gi)}
-    shared_paths = set().union(*deep_p.values()) & set().union(*deep_g.values()) \
-        if deep_p and deep_g else set()
+    deep_p, deep_g, shared_paths = _shared_nested_paths(p_rows, g_rows)
 
     if n * m > MAX_VECTOR_CELLS:
         if shared_paths:
@@ -251,17 +274,399 @@ def _best_pairing(pred: dict[Hashable, Row], gold: dict[Hashable, Row], scale: i
     return out
 
 
-def align(gold: Leaves, pred: Leaves, ordered: frozenset = frozenset()) -> tuple[Leaves, list]:
+Pairer = Callable[[dict[Hashable, Row], dict[Hashable, Row]],
+                  tuple[list[tuple[Hashable, Hashable]], list[int]]]
+Stage = Callable[[Sequence[Row], Sequence[Row], list[int]], sp.csr_matrix]
+
+
+def _leaf_count(row: Row) -> int:
+    return len(row.named) + sum(_leaf_count(c) for sub in row.arrays.values() for c in sub.values())
+
+
+def pair_exact(pred: dict[Hashable, Row], gold: dict[Hashable, Row]) -> tuple[list[tuple[Hashable, Hashable]], list[int]]:
+    """The default exact-equality pairer: sparse `P @ G.T` for flat arrays, recursive for nested ones."""
+    scale = 1 + sum(_leaf_count(r) for r in pred.values())
+    inexact: list[int] = []
+    pairs = _best_pairing(pred, gold, scale, inexact)
+    return [(i, j) for i, j, _, _ in pairs], inexact
+
+
+def _join_budgeted(parts: Sequence[str], max_chars: int | None, sep: str = " | ") -> str:
+    """Joins `parts` with `sep`, keeping total length within `max_chars`.
+
+    Uses water-filling when every field can receive a readable slice (`>= 16` chars), keeping short
+    identifying fields intact while sharing remaining budget across long prose fields. On ultra-wide rows
+    where even `16` chars per field wouldn't fit, packs readable field slices in order instead of shredding
+    every key into a 1-character stub."""
+    if not parts:
+        return ""
+    if max_chars is None:
+        return sep.join(parts)
+    if sum(len(p) for p in parts) + len(sep) * (len(parts) - 1) <= max_chars:
+        return sep.join(parts)
+    budget = max_chars - len(sep) * (len(parts) - 1)
+    if budget // len(parts) < 16:
+        out: list[str] = []
+        used = 0
+        for p in parts:
+            room = max_chars - used - (len(sep) if out else 0)
+            if room < 8:
+                break
+            piece = p[:room]
+            out.append(piece)
+            used += len(piece) + (len(sep) if len(out) > 1 else 0)
+        return sep.join(out)
+    # Water-fill shortest parts first so short identifying columns are never truncated by one huge prose field.
+    rem = budget
+    cap = budget
+    for left, length in enumerate(sorted(len(p) for p in parts)):
+        share = rem // (len(parts) - left)
+        if length <= share:
+            rem -= length
+        else:
+            cap = max(share, 1)
+            break
+    return sep.join(p[:cap] for p in parts)[:max_chars]
+
+
+def serialize_row(row: Row, *, max_chars: int | None = None) -> str:
+    """Deterministic text representation of a row for embeddings and tie-breaking, independent of row
+    position. Includes nested array content. When `max_chars` is given, water-fills the budget across fields
+    so one huge prose column cannot crowd out shorter identifying columns.
+
+    >>> r = _extract_rows_at(flatten({"t": ["alpha"]}), ((KEY, "t"),), frozenset())[0]
+    >>> serialize_row(r)
+    'alpha'
+    >>> r2 = _extract_rows_at(flatten({"r": [{"b": 2, "a": "x"}]}), ((KEY, "r"),), frozenset())[0]
+    >>> serialize_row(r2)
+    'a: x | b: 2'
+    """
+    raw = row.raw
+    if not row.arrays and len(raw) == 1 and () in raw:
+        s = str(raw[()])
+        return s if max_chars is None else s[:max_chars]
+    parts: list[str] = []
+    for a in sorted(raw, key=show):
+        parts.append(str(raw[a]) if not a else f"{show(a)}: {raw[a]}")
+    for path in sorted(row.arrays, key=show):
+        vals = row.arrays[path].values()
+        child_cap = None if max_chars is None else max(32, max_chars // max(len(vals), 1))
+        kids = sorted((r.key, serialize_row(r, max_chars=child_cap)) for r in vals)
+        inner = _join_budgeted([text for _, text in kids], max_chars, sep="; ")
+        parts.append(f"{show(path)}: [{inner}]")
+    return _join_budgeted(parts, max_chars, sep=" | ")
+
+
+def peel_exact_rows(
+    pred: dict[Hashable, Row], gold: dict[Hashable, Row],
+) -> tuple[list[tuple[Hashable, Hashable]], dict[Hashable, Row], dict[Hashable, Row]]:
+    """Matches canonically identical rows 1-to-1 in `O(N + M)` before approximate stages run.
+
+    Provably optimal for leaf-count weights and a fast heuristic for embedding weights; also prevents
+    top-K retrieval from starving duplicate rows."""
+    by_p: dict[tuple, list[Hashable]] = defaultdict(list)
+    by_g: dict[tuple, list[Hashable]] = defaultdict(list)
+    for i, r in pred.items():
+        by_p[r.key].append(i)
+    for j, r in gold.items():
+        by_g[r.key].append(j)
+
+    peeled: list[tuple[Hashable, Hashable]] = []
+    used_p: set[Hashable] = set()
+    used_g: set[Hashable] = set()
+    for key in sorted(set(by_p) & set(by_g)):
+        ps = sorted(by_p[key], key=lambda i: (serialize_row(pred[i]), str(i)))
+        gs = sorted(by_g[key], key=lambda j: (serialize_row(gold[j]), str(j)))
+        for i, j in zip(ps, gs):
+            peeled.append((i, j))
+            used_p.add(i)
+            used_g.add(j)
+    rem_p = {i: r for i, r in pred.items() if i not in used_p}
+    rem_g = {j: r for j, r in gold.items() if j not in used_g}
+    return peeled, rem_p, rem_g
+
+
+def exact_weights(pred_rows: Sequence[Row], gold_rows: Sequence[Row], inexact: list[int]) -> sp.csr_matrix:
+    """Counts matching canonical leaves per row pair, including nested arrays recursively."""
+    n, m = len(pred_rows), len(gold_rows)
+    W = _named_overlap_csr(pred_rows, gold_rows)
+    deep_p, deep_g, shared_paths = _shared_nested_paths(pred_rows, gold_rows)
+    if shared_paths:
+        scale = 1 + sum(_leaf_count(r) for r in pred_rows)
+        left = [i for i, ps in deep_p.items() if ps & shared_paths]
+        right = [j for j, gs in deep_g.items() if gs & shared_paths]
+        add_r, add_c, add_v = [], [], []
+        for i in left:
+            for j in right:
+                nested = 0
+                for path in deep_p[i] & deep_g[j]:
+                    for _a, _b, mt, _sh in _best_pairing(pred_rows[i].arrays[path], gold_rows[j].arrays[path],
+                                                         scale, inexact):
+                        nested += mt
+                if nested:
+                    add_r.append(i); add_c.append(j); add_v.append(float(nested))
+        if add_v:
+            W = (W + sp.csr_matrix((add_v, (add_r, add_c)), shape=(n, m), dtype=np.float64)).tocsr()
+    W.eliminate_zeros()
+    return W
+
+
+_EMBED_CHUNK_CELLS = 16 * 10**6
+_FLOAT32_TIE_EPS = 1e-6
+
+
+def _embed_unique(texts: Sequence[str], embed_fn: Callable[[Sequence[str]], np.ndarray]) -> np.ndarray:
+    uniq: list[str] = []
+    index: dict[str, int] = {}
+    ids = np.empty(len(texts), dtype=np.int32)
+    for idx, t in enumerate(texts):
+        u = index.get(t)
+        if u is None:
+            u = index[t] = len(uniq)
+            uniq.append(t)
+        ids[idx] = u
+    vecs = np.asarray(embed_fn(uniq), dtype=np.float32)
+    if vecs.ndim != 2 or vecs.shape[0] != len(uniq):
+        raise ValueError(f"embed_fn must return a 2D array of shape ({len(uniq)}, D); got {vecs.shape}")
+    if not np.all(np.isfinite(vecs)):
+        raise ValueError("embed_fn returned NaN or Inf values")
+    norms = np.linalg.norm(vecs, axis=1, keepdims=True)
+    vecs = np.divide(vecs, norms, out=np.zeros_like(vecs), where=norms > 0)
+    return vecs[ids]
+
+
+def _topk_dense(A: np.ndarray, B: np.ndarray, k: int,
+                threshold: float = 0.0) -> tuple[np.ndarray, np.ndarray, np.ndarray, bool]:
+    n, m = A.shape[0], B.shape[0]
+    chunk = max(1, _EMBED_CHUNK_CELLS // max(m, 1))
+    cap = max(2 * k, k + 16)
+    pruned = False
+    out_r: list[np.ndarray] = []
+    out_c: list[np.ndarray] = []
+    out_v: list[np.ndarray] = []
+    all_cols = np.arange(m, dtype=np.int32) if m <= k else None
+    for start in range(0, n, chunk):
+        end = min(start + chunk, n)
+        sims = A[start:end] @ B.T
+        top = None if all_cols is not None else np.argpartition(-sims, k - 1, axis=1)[:, :k]
+        for off in range(end - start):
+            row = sims[off]
+            if all_cols is not None:
+                picked = all_cols
+            else:
+                assert top is not None
+                thresh = max(float(row[top[off]].min()), threshold)
+                ties = np.flatnonzero(row >= thresh - _FLOAT32_TIE_EPS)
+                if len(ties) <= cap:
+                    picked = ties
+                else:
+                    strictly_above = np.flatnonzero(row > thresh + _FLOAT32_TIE_EPS)
+                    at_boundary = np.flatnonzero(
+                        (row >= thresh - _FLOAT32_TIE_EPS) & (row <= thresh + _FLOAT32_TIE_EPS)
+                    )
+                    # Deterministic tie-break by sorted column index preserves P2 permutation invariance.
+                    picked = np.concatenate([strictly_above, at_boundary[:max(cap - len(strictly_above), 0)]])
+            vals = row[picked]
+            keep = vals >= threshold if threshold > 0.0 else vals > 0.0
+            picked, vals = picked[keep], vals[keep]
+            if len(picked) < int(np.count_nonzero(row > 0.0)):
+                pruned = True
+            if len(picked):
+                out_r.append(np.full(len(picked), start + off, dtype=np.int32))
+                out_c.append(picked.astype(np.int32))
+                out_v.append(vals.astype(np.float64))
+    if not out_r:
+        return np.empty(0, dtype=np.int32), np.empty(0, dtype=np.int32), np.empty(0, dtype=np.float64), pruned
+    return np.concatenate(out_r), np.concatenate(out_c), np.concatenate(out_v), pruned
+
+
+def _csr_from_max(n: int, m: int, rows: np.ndarray, cols: np.ndarray, vals: np.ndarray) -> sp.csr_matrix:
+    if len(rows) == 0:
+        return sp.csr_matrix((n, m), dtype=np.float64)
+    stride = max(int(m), 1)
+    flat = rows.astype(np.int64) * stride + cols.astype(np.int64)
+    order = np.argsort(flat, kind="mergesort")
+    flat, vals = flat[order], vals[order]
+    uniq_flat, first = np.unique(flat, return_index=True)
+    max_vals = np.maximum.reduceat(vals, first)
+    r = (uniq_flat // stride).astype(np.int32)
+    c = (uniq_flat % stride).astype(np.int32)
+    W = sp.csr_matrix((max_vals, (r, c)), shape=(n, m), dtype=np.float64)
+    W.eliminate_zeros()
+    return W
+
+
+def top_k_embed(
+    embed_fn: Callable[[Sequence[str]], np.ndarray],
+    *,
+    k: int = 15,
+    threshold: float = 0.0,
+    serialize: Callable[[Row], str] = serialize_row,
+) -> Stage:
+    """Symmetric top-K retrieval from dense row embeddings (`O(N + M)` embed calls), returning positive
+    cosine similarities (`>= threshold`) as sparse weights. Sees nested arrays through `serialize`."""
+    if k < 1:
+        raise ValueError(f"k must be at least 1, got {k!r}")
+    if not 0.0 <= threshold <= 1.0:
+        raise ValueError(f"threshold must be in [0, 1], got {threshold!r}")
+
+    def _stage(pred_rows: Sequence[Row], gold_rows: Sequence[Row], inexact: list[int]) -> sp.csr_matrix:
+        n, m = len(pred_rows), len(gold_rows)
+        if not n or not m:
+            return sp.csr_matrix((n, m), dtype=np.float64)
+        texts = [serialize(r) for r in pred_rows] + [serialize(r) for r in gold_rows]
+        vecs = _embed_unique(texts, embed_fn)
+        ep, eg = vecs[:n], vecs[n:]
+        r1, c1, v1, p1 = _topk_dense(ep, eg, k, threshold)
+        c2, r2, v2, p2 = _topk_dense(eg, ep, k, threshold)
+        if p1 or p2:
+            inexact.append(max(n, m))
+        return _csr_from_max(n, m, np.concatenate([r1, r2]), np.concatenate([c1, c2]), np.concatenate([v1, v2]))
+
+    return _stage
+
+
+def _encode_unique(items: Sequence[tuple[int, Any]]) -> tuple[list[Any], np.ndarray, np.ndarray]:
+    uniq: list[Any] = []
+    idx: dict[Hashable, int] = {}
+    r_ids = np.empty(len(items), dtype=np.int32)
+    u_ids = np.empty(len(items), dtype=np.int32)
+    for pos, (row_i, val) in enumerate(items):
+        k = matchers._freeze(val)
+        u = idx.get(k)
+        if u is None:
+            u = idx[k] = len(uniq)
+            uniq.append(val)
+        r_ids[pos] = row_i
+        u_ids[pos] = u
+    return uniq, r_ids, u_ids
+
+
+def column_sim(
+    sim_matrix_fn: Callable[[Sequence[Any], Sequence[Any]], np.ndarray | sp.spmatrix],
+    *,
+    skip_exact: bool = False,
+) -> Stage:
+    """Row-pair weights via per-column unique-value similarity matrices.
+
+    Prices flat `named` columns at this depth (not nested arrays). When `skip_exact=True`, zeroes out pairs
+    whose `values.canon_key` already agrees so `add(exact_weights, column_sim(..., skip_exact=True))` never
+    double-counts exact matches."""
+    def _stage(pred_rows: Sequence[Row], gold_rows: Sequence[Row], inexact: list[int]) -> sp.csr_matrix:
+        n, m = len(pred_rows), len(gold_rows)
+        p_cols: dict[Address, list[tuple[int, Any]]] = defaultdict(list)
+        g_cols: dict[Address, list[tuple[int, Any]]] = defaultdict(list)
+        for i, r in enumerate(pred_rows):
+            for a, v in r.raw.items():
+                p_cols[a].append((i, v))
+        for j, r in enumerate(gold_rows):
+            for a, v in r.raw.items():
+                g_cols[a].append((j, v))
+
+        total = sp.csr_matrix((n, m), dtype=np.float64)
+        for a in set(p_cols) & set(g_cols):
+            u_p, pr_ids, pu_ids = _encode_unique(p_cols[a])
+            u_g, gr_ids, gu_ids = _encode_unique(g_cols[a])
+            S = sim_matrix_fn(u_p, u_g)
+            S_mat = S.toarray().astype(np.float64, copy=False) if sp.issparse(S) else np.asarray(S, dtype=np.float64)
+            if S_mat.shape != (len(u_p), len(u_g)):
+                raise ValueError(f"sim_matrix_fn returned shape {S_mat.shape}, expected {(len(u_p), len(u_g))}")
+            if not np.all(np.isfinite(S_mat)):
+                raise ValueError("sim_matrix_fn returned NaN or Inf scores")
+            needs_neg_zero = bool((S_mat < 0.0).any())
+            if skip_exact or needs_neg_zero:
+                S_mat = S_mat.copy()
+                if skip_exact:
+                    by_gc: dict[str, list[int]] = defaultdict(list)
+                    for j, v in enumerate(u_g):
+                        by_gc[values.canon_key(v)].append(j)
+                    for i, v in enumerate(u_p):
+                        if (ck := values.canon_key(v)) in by_gc:
+                            S_mat[i, by_gc[ck]] = 0.0
+                if needs_neg_zero:
+                    S_mat[S_mat < 0.0] = 0.0
+            S_sp = sp.csr_matrix(S_mat)
+            if S_sp.nnz:
+                I_p = sp.csr_matrix((np.ones(len(pr_ids)), (pr_ids, pu_ids)), shape=(n, len(u_p)))
+                I_g = sp.csr_matrix((np.ones(len(gr_ids)), (gr_ids, gu_ids)), shape=(m, len(u_g)))
+                total = total + (I_p @ S_sp @ I_g.T)
+
+        total = total.tocsr()
+        total.eliminate_zeros()
+        return total
+
+    return _stage
+
+
+def add(*stages: Stage) -> Stage:
+    """Element-wise sum of multiple stages (e.g. `add(exact_weights, top_k_embed(embed, k=15, threshold=0.55))`)."""
+    if not stages:
+        raise ValueError("add requires at least one stage")
+
+    def _stage(pred_rows: Sequence[Row], gold_rows: Sequence[Row], inexact: list[int]) -> sp.csr_matrix:
+        out = stages[0](pred_rows, gold_rows, inexact).tocsr()
+        for stage in stages[1:]:
+            out = (out + stage(pred_rows, gold_rows, inexact).tocsr()).tocsr()
+        out.eliminate_zeros()
+        return out
+
+    return _stage
+
+
+def pair_pipeline(stage: Stage = exact_weights, *, peel_exact: bool = True) -> Pairer:
+    """Composable row pairer: exact-row peeling -> sparse-weight `stage` -> sparse Hungarian.
+
+    `stage` takes `(pred_rows, gold_rows, inexact)` and returns a sparse `(N, M)` weight matrix."""
+    def _pair(pred: dict[Hashable, Row], gold: dict[Hashable, Row]) -> tuple[list[tuple[Hashable, Hashable]], list[int]]:
+        if not pred or not gold:
+            return [], []
+        if peel_exact:
+            peeled, rem_p, rem_g = peel_exact_rows(pred, gold)
+            if not rem_p or not rem_g:
+                return peeled, []
+        else:
+            peeled, rem_p, rem_g = [], pred, gold
+
+        pi = sorted(rem_p, key=lambda i: (rem_p[i].key, serialize_row(rem_p[i])))
+        gi = sorted(rem_g, key=lambda j: (rem_g[j].key, serialize_row(rem_g[j])))
+        inexact: list[int] = []
+        W = stage([rem_p[i] for i in pi], [rem_g[j] for j in gi], inexact)
+        if W.nnz == 0:
+            return peeled, inexact
+        solved, _, _ = OM.sparse_pairs(pi, gi, W)
+        return peeled + solved, inexact
+
+    return _pair
+
+
+def _validate_pairs(pairs: Sequence[tuple[Hashable, Hashable]],
+                    pred_rows: dict[Hashable, Row], gold_rows: dict[Hashable, Row]) -> dict[Hashable, Hashable]:
+    paired: dict[Hashable, Hashable] = {}
+    used_g: set[Hashable] = set()
+    for p_idx, g_idx in pairs:
+        if p_idx not in pred_rows:
+            raise ValueError(f"pairer returned unknown predicted row index {p_idx!r}")
+        if g_idx not in gold_rows:
+            raise ValueError(f"pairer returned unknown gold row index {g_idx!r}")
+        if p_idx in paired:
+            raise ValueError(f"pairer mapped predicted row {p_idx!r} more than once")
+        if g_idx in used_g:
+            raise ValueError(f"pairer mapped two predicted rows to gold row {g_idx!r}")
+        paired[p_idx] = g_idx
+        used_g.add(g_idx)
+    return paired
+
+
+def align(gold: Leaves, pred: Leaves, ordered: frozenset = frozenset(), *,
+          pairer: Pairer = pair_exact) -> tuple[Leaves, list]:
     """Renumbers the prediction's rows to match the gold's. Returns the rewritten addresses, and the sizes
-    of any array too big to pair exactly.
+    of any array not paired exactly.
 
     Object keys mean the same thing on both sides (the schema names them), but array indices don't: a
     system's row 0 may be the gold's row 2. Once rows are paired and renumbered, scoring compares two
-    sets of addresses. Pricing a pair of rows can need a pairing of their nested arrays:
-
-        _best_pairing(gold books, predicted books)
-            _worth_if_paired(book A, book B)             are these the same book?
-                _best_pairing(A.chapters, B.chapters)    only the chapters can say
+    sets of addresses. By default (`pairer=pair_exact`) this runs exact canonical pairing, descending into
+    nested arrays when pricing outer rows. Pass a custom `pairer` (such as `pair_pipeline(...)`) to align
+    rows with fuzzy or embedding weights.
 
     It works outside in, one depth at a time. When an outer row moves, its nested arrays are
     located again before pairing the next depth. An `ordered` array is left as it is.
@@ -272,7 +677,6 @@ def align(gold: Leaves, pred: Leaves, ordered: frozenset = frozenset()) -> tuple
     True
     """
     inexact: list = []
-    scale = 1 + len(pred)
     renamed_any = False
     paired_array = False
     # Renumbering can change array addresses, but preserves their depths and order policy.
@@ -290,7 +694,9 @@ def align(gold: Leaves, pred: Leaves, ordered: frozenset = frozenset()) -> tuple
             paired_array = True
             gold_rows = _extract_rows_at(gold_groups[prefix], prefix, ordered)
             pred_rows = _extract_rows_at(pred_groups[prefix], prefix, ordered)
-            paired = {i: j for i, j, _, _ in _best_pairing(pred_rows, gold_rows, scale, inexact)}
+            got_pairs, arr_inexact = pairer(pred_rows, gold_rows)
+            inexact.extend(arr_inexact)
+            paired = _validate_pairs(got_pairs, pred_rows, gold_rows)
             for pred_index in pred_rows:
                 if pred_index in paired:
                     aligned_index = paired[pred_index]
