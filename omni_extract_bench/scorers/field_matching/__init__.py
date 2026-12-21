@@ -17,7 +17,7 @@ malformed gold raises a `ValueError`. The public functions are imported here, so
 `field_matching.score(pred, gold, schema)` scores one prediction.
 """
 from . import compare, documents, matchers, matching, pairing, recognise, values
-from .compare import Plan, Verdict, finish, prepare, score
+from .compare import Verdict, score
 from .documents import INDEX, KEY, format_node, is_open_map, node_key, resolve_refs, show, unwrap_schema
 from .field_matching import (DEFAULT_RUBRIC, FieldMatching, FuzzyMatching, Gold, LLMJudge, LLMMatching,
                              RowEmbedder, check, gold, summarize)
@@ -25,7 +25,7 @@ from .matchers import Decision, LeafPair
 from .pairing import align, pair_pipeline
 
 __all__ = ["DEFAULT_RUBRIC", "INDEX", "KEY", "Decision", "FieldMatching", "FuzzyMatching", "Gold",
-           "LLMJudge", "LLMMatching", "LeafPair", "Plan", "RowEmbedder", "Verdict", "align", "check",
-           "compare", "documents", "finish", "format_node", "gold", "is_open_map", "matchers", "matching",
-           "node_key", "pair_pipeline", "pairing", "prepare", "recognise", "resolve_refs", "score", "show",
+           "LLMJudge", "LLMMatching", "LeafPair", "RowEmbedder", "Verdict", "align", "check",
+           "compare", "documents", "format_node", "gold", "is_open_map", "matchers", "matching",
+           "node_key", "pair_pipeline", "pairing", "recognise", "resolve_refs", "score", "show",
            "summarize", "unwrap_schema", "values"]

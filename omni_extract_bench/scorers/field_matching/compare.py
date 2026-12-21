@@ -73,8 +73,9 @@ def _resolve_order(order_matters: bool | Iterable[str], schema: Any,
     return frozenset(out)
 
 
-class Plan(NamedTuple):
-    """An aligned document ready for leaf matching (`prepare` -> judge `plan.pairs` -> `finish`)."""
+class Aligned(NamedTuple):
+    """One document pair after normalisation, flattening, and row alignment (`align_document`), holding
+    `.pairs` ready to judge before `score_aligned`."""
 
     gold_leaves: Leaves
     pred_leaves: Leaves
@@ -86,13 +87,13 @@ class Plan(NamedTuple):
     pairs: tuple[matchers.LeafPair, ...]
 
 
-def prepare(pred: Any, gold: Any, schema: Any,
-            order_matters: bool | Iterable[str] = (),
-            absent: Callable[[Any], bool] = values.states_nothing,
-            *,
-            aligner: pairing.Pairer = pair_exact) -> Plan:
-    """Flattens and aligns one document pair, returning a `Plan` whose `pairs` can be judged offline,
-    batched across a dataset, or passed straight to `finish`."""
+def align_document(pred: Any, gold: Any, schema: Any,
+                   order_matters: bool | Iterable[str] = (),
+                   absent: Callable[[Any], bool] = values.states_nothing,
+                   *,
+                   aligner: pairing.Pairer = pair_exact) -> Aligned:
+    """Normalises, flattens, and aligns one document pair into an `Aligned` whose `.pairs` can be judged
+    offline, batched across a dataset (e.g. from `Scorer.score_all`), or passed straight to `score_aligned`."""
     if pred is not None and not isinstance(pred, dict):
         raise TypeError(f"the prediction must be a JSON object, the extraction, or None for no answer; "
                         f"got a {type(pred).__name__}")
@@ -141,7 +142,7 @@ def prepare(pred: Any, gold: Any, schema: Any,
         )
         for a in shared
     )
-    return Plan(
+    return Aligned(
         gold_leaves=gold_leaves,
         pred_leaves=pred_leaves,
         skipped=skipped,
@@ -178,18 +179,19 @@ def _unpair_zero_match_rows(gold_leaves: Leaves, pred_leaves: Leaves, ordered: f
     return out, notes
 
 
-def finish(plan: Plan, decisions: Sequence[bool | np.bool_ | matchers.Decision], *,
-           verdicts: bool = False) -> dict:
-    """Completes a `Plan` given one binary decision per pair in `plan.pairs`.
+def score_aligned(aligned: Aligned, decisions: Sequence[bool | np.bool_ | matchers.Decision], *,
+                  verdicts: bool = False) -> dict:
+    """Tallies an `Aligned` document pair given one binary decision per pair in `aligned.pairs`.
 
     Any unordered array element paired by a decoupled aligner that earned zero matched leaves under
     `decisions` is un-paired (`unfound` + `invented_item`), preserving METRIC_SPEC §3.3."""
     decs = [matchers.decide(d) for d in decisions]
-    if len(decs) != len(plan.pairs):
-        raise ValueError(f"finish expected {len(plan.pairs)} decisions for plan.pairs, got {len(decs)}")
-    by_addr = {p.address: d for p, d in zip(plan.pairs, decs, strict=True)}
-    pred_leaves, unpair_notes = _unpair_zero_match_rows(plan.gold_leaves, plan.pred_leaves, plan.ordered, by_addr)
-    gold_leaves = plan.gold_leaves
+    if len(decs) != len(aligned.pairs):
+        raise ValueError(f"score_aligned expected {len(aligned.pairs)} decisions for aligned.pairs, got {len(decs)}")
+    by_addr = {p.address: d for p, d in zip(aligned.pairs, decs, strict=True)}
+    pred_leaves, unpair_notes = _unpair_zero_match_rows(aligned.gold_leaves, aligned.pred_leaves,
+                                                        aligned.ordered, by_addr)
+    gold_leaves = aligned.gold_leaves
     shared = set(gold_leaves) & set(pred_leaves)
     only_gold = set(gold_leaves) - shared
     only_pred = set(pred_leaves) - shared
@@ -197,14 +199,14 @@ def finish(plan: Plan, decisions: Sequence[bool | np.bool_ | matchers.Decision],
     matched = sum(1 for a in shared if by_addr[a].ok)
     misread = len(shared) - matched
     unfound = len(only_gold)
-    extra_kind = {a: _classify_extra(a, plan.slots) for a in only_pred}
+    extra_kind = {a: _classify_extra(a, aligned.slots) for a in only_pred}
     extra = collections.Counter(extra_kind.values())
     gold_rows = _object_rows(gold_leaves)
     pred_rows = _object_rows(pred_leaves)
 
     total = len(union)
     asserted = len(pred_leaves)
-    if total == 0 and not plan.skipped and not plan.pred_missing:
+    if total == 0 and not aligned.skipped and not aligned.pred_missing:
         # Both sides asserted zero non-empty leaves (e.g. an empty filtered array or all-null
         # object) with nothing skipped: exact empty-vs-empty agreement satisfies P1 identity.
         accuracy = found = read_right = recall = precision = f1 = 1.0
@@ -218,7 +220,7 @@ def finish(plan: Plan, decisions: Sequence[bool | np.bool_ | matchers.Decision],
     per_address: list[Verdict] = []
     if verdicts:
         per_address = [Verdict(a, None, None, None, None, result="skipped_open_map")
-                       for a in plan.skipped]
+                       for a in aligned.skipped]
         for a in sorted(union, key=_reading_order):
             gold_canon = values.canon_key(gold_leaves[a]) if a in gold_leaves else None
             pred_canon = values.canon_key(pred_leaves[a]) if a in pred_leaves else None
@@ -255,9 +257,9 @@ def finish(plan: Plan, decisions: Sequence[bool | np.bool_ | matchers.Decision],
         "gold_rows": len(gold_rows),
         "pred_rows": len(pred_rows),
         "matched_rows": len(gold_rows & pred_rows),
-        "matching_exact": not plan.inexact,
-        "approximated": sorted(set(plan.inexact), reverse=True),
-        "skipped_open_maps": [show(a) for a in plan.skipped],
+        "matching_exact": not aligned.inexact,
+        "approximated": sorted(set(aligned.inexact), reverse=True),
+        "skipped_open_maps": [show(a) for a in aligned.skipped],
         **({"verdicts": per_address} if verdicts else {}),
     }
 
@@ -285,9 +287,9 @@ def score(pred: Any, gold: Any, schema: Any,
     `matcher` decides whether each aligned `(pred, gold)` leaf pair agrees (binary, default: exact
     `canon_key` equality). `aligner` decides how array rows are paired before leaf scoring (default:
     exact canonical pairing, never silently calling `matcher` on `N * M` pairs). For dataset-wide batching
-    or async leaf judging, call `prepare(...)` and `finish(...)` directly."""
-    plan = prepare(pred, gold, schema, order_matters=order_matters, absent=absent, aligner=aligner)
-    return finish(plan, matchers.run(matcher, plan.pairs), verdicts=verdicts)
+    or async leaf judging, call `align_document(...)` and `score_aligned(...)` directly."""
+    aligned = align_document(pred, gold, schema, order_matters=order_matters, absent=absent, aligner=aligner)
+    return score_aligned(aligned, matchers.run(matcher, aligned.pairs), verdicts=verdicts)
 
 
 class Verdict(NamedTuple):

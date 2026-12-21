@@ -24,13 +24,12 @@ from omni_extract_bench.scorers.field_matching import (
     LLMJudge,
     LLMMatching,
     LeafPair,
+    compare,
     documents,
-    finish,
     matchers,
     matching,
     pair_pipeline,
     pairing,
-    prepare,
     score,
 )
 from omni_extract_bench.scorers.field_matching import field_matching as fm_mod
@@ -269,14 +268,14 @@ def test_decoupled_zero_match_rows_always_unpair_and_preserve_notes():
     assert all(v.note == "unpaired: different values" for v in got["verdicts"])
 
 
-def test_prepare_and_finish_support_external_batch_judging():
+def test_align_document_and_score_aligned_support_external_batch_judging():
     schema = {"properties": {"a": {"type": "string"}, "b": {"type": "string"}}}
-    p1 = prepare({"a": "IBM", "b": "ok"}, {"a": "International Business Machines", "b": "ok"}, schema)
-    p2 = prepare({"a": "nope", "b": "ok"}, {"a": "yes", "b": "ok"}, schema)
-    all_pairs = list(p1.pairs) + list(p2.pairs)
+    a1 = compare.align_document({"a": "IBM", "b": "ok"}, {"a": "International Business Machines", "b": "ok"}, schema)
+    a2 = compare.align_document({"a": "nope", "b": "ok"}, {"a": "yes", "b": "ok"}, schema)
+    all_pairs = list(a1.pairs) + list(a2.pairs)
     all_decs = [Decision(p.pred == p.gold or p.pred == "IBM", "batch") for p in all_pairs]
-    r1 = finish(p1, all_decs[:len(p1.pairs)], verdicts=True)
-    r2 = finish(p2, all_decs[len(p1.pairs):])
+    r1 = compare.score_aligned(a1, all_decs[:len(a1.pairs)], verdicts=True)
+    r2 = compare.score_aligned(a2, all_decs[len(a1.pairs):])
     assert r1["accuracy"] == 1.0
     assert r2["accuracy"] == 0.5
 

@@ -154,8 +154,9 @@ For custom binary similarity functions and decoupled row alignment on dense tabl
 - `pairing.pair_pipeline(*stages, peel_exact=True)`: chains sparse-weight stages
   (`exact_weights`, `top_k_embed`, `column_sim`, `add`) after `O(N + M)` exact-row peeling and solves with
   exact Hungarian;
-- `prepare(...)` and `finish(plan, decisions, ...)`: two-phase split of `score` for dataset-wide batching,
-  async leaf judging, or cost estimation outside the scorer; and
+- `compare.align_document(...) -> Aligned` and `compare.score_aligned(aligned, decisions, ...)`: two-phase
+  split of `score` at the alignment/judging boundary for cross-document batching (e.g. `Scorer.score_all`),
+  corpus deduplication, or cost preview outside the scorer; and
 - built-in diagnostic `omni-bench-core` scorers beside reference `FieldMatching` (never comparable to
   `field_matching` scores):
   - `FuzzyMatching(threshold=0.85, metric="ratio", align="fuzzy", text_only=True, same_digits=True, min_length=10)`
