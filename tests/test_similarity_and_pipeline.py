@@ -563,6 +563,13 @@ def test_llm_matching_verdict_parser_cost_rubric_and_cli(tmp_path, capsys, monke
             )
     assert LLMMatching(scale="1-5").rubric == fm_mod.DEFAULT_RUBRIC_1_5
     assert LLMMatching(scale="binary").rubric == fm_mod.DEFAULT_RUBRIC
+    # Structured decoding emits keys in schema order: `reason` must precede `match` / `score`.
+    bin_item = fm_mod._JUDGE_RESPONSE_SCHEMA["properties"]["verdicts"]["items"]
+    assert list(bin_item["properties"]) == ["id", "reason", "match"]
+    assert bin_item["required"] == ["id", "reason", "match"]
+    sc_item = fm_mod._JUDGE_SCORE_SCHEMA["properties"]["verdicts"]["items"]
+    assert list(sc_item["properties"]) == ["id", "reason", "score"]
+    assert sc_item["required"] == ["id", "reason", "score"]
     with pytest.raises(ValueError, match="scale"):
         LLMMatching(scale="1-10")
     with pytest.raises(ValueError, match="min_score"):
