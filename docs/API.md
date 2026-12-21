@@ -161,11 +161,12 @@ For custom binary similarity functions and decoupled row alignment on dense tabl
   `field_matching` scores):
   - `FuzzyMatching(threshold=0.85, metric="ratio", align="fuzzy", text_only=True, same_digits=True, min_length=10)`
     (OCR-tolerance diagnostic; requires `omni-extract-bench[fuzzy]` for deterministic `rapidfuzz` scores); and
-  - `LLMMatching(model="openai/gpt-6-luna", rubric=DEFAULT_RUBRIC, base_url="https://openrouter.ai/api/v1", embed_model="openai/text-embedding-3-small", align="embed", top_k=15, embed_threshold=0.55, leaf_batch_size=20, batch_workers=4, reasoning_effort="low", timeout=120.0, judge=None)`
+  - `LLMMatching(model="openai/gpt-6-luna", rubric=None, scale="binary", min_score=4, base_url="https://openrouter.ai/api/v1", embed_model="openai/text-embedding-3-small", align="embed", top_k=15, embed_threshold=0.55, leaf_batch_size=20, batch_workers=4, reasoning_effort="low", timeout=120.0, judge=None)`
     (uses `omni_bench_core.scorer.ask` with `LLMJudge` / `RowEmbedder` adapters, reads `OPENROUTER_API_KEY`
     for OpenRouter or `OPENAI_API_KEY` for other `base_url`s, tracks original-grading USD when reported by
-    the provider plus token counts across cache hits, and accepts any inline `rubric` string, `.md`/`.txt`
-    rubric file path, or custom `judge` adapter).
+    the provider plus token counts across cache hits, supports `scale="1-5"` snapped to binary at `min_score`
+    with `[score/5]` recorded in `Verdict.note`, and accepts any inline `rubric` string, `.md`/`.txt` rubric
+    file path, or custom `judge` adapter).
 
 [`METRIC_SPEC.md`](./METRIC_SPEC.md) is the full specification.
 

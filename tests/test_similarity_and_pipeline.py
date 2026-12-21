@@ -541,6 +541,33 @@ def test_llm_matching_verdict_parser_cost_rubric_and_cli(tmp_path, capsys, monke
     with pytest.raises(ValueError, match="boolean"):
         fm_mod._parse_verdicts_json(json.dumps({"verdicts": [{"id": 0, "match": "yes", "reason": "ok"}]}), 1)
 
+    # 1b. 1-5 scale parsing, validation, min_score snapping, and default rubric selection
+    scored = fm_mod._parse_verdicts_json(
+        json.dumps({"verdicts": [
+            {"id": 0, "score": 4, "reason": "same core facts"},
+            {"id": 1, "score": 3, "reason": "dropped qualifier"},
+        ]}),
+        2, scale="1-5", min_score=4,
+    )
+    assert scored == [
+        {"match": True, "score": 4, "reason": "[4/5] same core facts"},
+        {"match": False, "score": 3, "reason": "[3/5] dropped qualifier"},
+    ]
+    assert fm_mod._parse_verdicts_json(
+        json.dumps({"verdicts": [{"id": 0, "score": 4, "reason": "ok"}]}), 1, scale="1-5", min_score=5,
+    )[0]["match"] is False
+    for bad_score in (0, 6, 4.5, True, "4"):
+        with pytest.raises(ValueError, match="integer 1..5"):
+            fm_mod._parse_verdicts_json(
+                json.dumps({"verdicts": [{"id": 0, "score": bad_score, "reason": "x"}]}), 1, scale="1-5",
+            )
+    assert LLMMatching(scale="1-5").rubric == fm_mod.DEFAULT_RUBRIC_1_5
+    assert LLMMatching(scale="binary").rubric == fm_mod.DEFAULT_RUBRIC
+    with pytest.raises(ValueError, match="scale"):
+        LLMMatching(scale="1-10")
+    with pytest.raises(ValueError, match="min_score"):
+        LLMMatching(scale="1-5", min_score=6)
+
     # 2. Paid malformed response preserves cost on SystemFailed, and OpenAI timeout/connection errors are transient.
     import httpx
     import openai
