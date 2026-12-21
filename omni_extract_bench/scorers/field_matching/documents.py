@@ -316,7 +316,16 @@ def _schema_nodes(schema: Any, prefix: Address = ()) -> set[Address]:
     ...     key=format_node)]
     ['n', 'rows', 'rows[*]', 'rows[*].q']
     """
-    return set(schema_map(schema, prefix))
+    schema = unwrap_schema(schema) if isinstance(schema, dict) else {}
+    if is_open_map(schema):
+        return set()
+    props, item = schema.get("properties") or {}, schema.get("items")
+    out: set[Address] = {prefix} if prefix else set()
+    for key, sub in props.items():
+        out |= _schema_nodes(sub, prefix + ((KEY, key),))
+    if item is not None:
+        out |= _schema_nodes(item, prefix + ((INDEX, None),))
+    return out
 
 
 def _classify_extra(address: Address, slots: set[Address]) -> str:

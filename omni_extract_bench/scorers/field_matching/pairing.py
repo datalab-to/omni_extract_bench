@@ -4,7 +4,7 @@ sides.
 - `align`: renumbers the prediction's rows to match the gold's, outside in by array depth;
 - `pair_exact`: the default exact-equality pairer (sparse `P @ G.T`, recursive for nested arrays); and
 - `pair_pipeline`: composable alignment for fuzzy and embedding matchers:
-  exact-row peeling -> chained sparse-weight stages (`exact_weights`, `top_k_embed`, `column_sim`, `add`) ->
+  exact-row peeling -> sparse-weight stage (`exact_weights`, `top_k_embed`, `column_sim`, `add`) ->
   sparse Hungarian solve."""
 from __future__ import annotations
 
@@ -37,8 +37,8 @@ class Row(NamedTuple):
 
     named: Leaves
     arrays: dict[Address, dict[Hashable, "Row"]]
-    key: tuple = ()
-    raw: Leaves | None = None
+    key: tuple
+    raw: Leaves
 
     def is_object(self) -> bool:
         """True if the element is an object (has named children), not a plain value or an array. Only
@@ -64,10 +64,6 @@ class Row(NamedTuple):
                                for i, sub in rows.items()}
                   for array_path, rows in grouped.items()}
         return cls(named, arrays, _content_key(named, arrays), raw)
-
-
-def _raw(row: Row) -> Leaves:
-    return row.raw if row.raw is not None else row.named
 
 
 def _content_key(named: Leaves, arrays: dict) -> tuple:
@@ -280,7 +276,7 @@ def _best_pairing(pred: dict[Hashable, Row], gold: dict[Hashable, Row], scale: i
 
 Pairer = Callable[[dict[Hashable, Row], dict[Hashable, Row]],
                   tuple[list[tuple[Hashable, Hashable]], list[int]]]
-Stage = Callable[[Sequence[Row], Sequence[Row], sp.csr_matrix | None, list[int]], sp.csr_matrix]
+Stage = Callable[[Sequence[Row], Sequence[Row], list[int]], sp.csr_matrix]
 
 
 def _leaf_count(row: Row) -> int:
@@ -345,7 +341,7 @@ def serialize_row(row: Row, *, max_chars: int | None = None) -> str:
     >>> serialize_row(r2)
     'a: x | b: 2'
     """
-    raw = _raw(row)
+    raw = row.raw
     if not row.arrays and len(raw) == 1 and () in raw:
         s = str(raw[()])
         return s if max_chars is None else s[:max_chars]
@@ -390,37 +386,18 @@ def peel_exact_rows(
     return peeled, rem_p, rem_g
 
 
-def _support_coords(support: sp.csr_matrix) -> tuple[np.ndarray, np.ndarray]:
-    coo = support.tocoo()
-    keep = coo.data > 0.0
-    return coo.row[keep].astype(np.int32), coo.col[keep].astype(np.int32)
-
-
-def exact_weights(pred_rows: Sequence[Row], gold_rows: Sequence[Row],
-                  support: sp.csr_matrix | None, inexact: list[int]) -> sp.csr_matrix:
+def exact_weights(pred_rows: Sequence[Row], gold_rows: Sequence[Row], inexact: list[int]) -> sp.csr_matrix:
     """Counts matching canonical leaves per row pair, including nested arrays recursively."""
     n, m = len(pred_rows), len(gold_rows)
     W = _named_overlap_csr(pred_rows, gold_rows)
-    if support is not None:
-        mask = support.tocsr().copy()
-        mask.eliminate_zeros()
-        if mask.nnz:
-            mask.data[:] = 1.0
-        W = W.multiply(mask).tocsr()
-
     deep_p, deep_g, shared_paths = _shared_nested_paths(pred_rows, gold_rows)
     if shared_paths:
         scale = 1 + sum(_leaf_count(r) for r in pred_rows)
-        if support is None:
-            left = [i for i, ps in deep_p.items() if ps & shared_paths]
-            right = [j for j, gs in deep_g.items() if gs & shared_paths]
-            cand = [(i, j) for i in left for j in right]
-        else:
-            rs, cs = _support_coords(support)
-            cand = [(i, j) for i, j in zip(rs.tolist(), cs.tolist(), strict=True) if deep_p[i] & deep_g[j]]
-        if cand:
-            add_r, add_c, add_v = [], [], []
-            for i, j in cand:
+        left = [i for i, ps in deep_p.items() if ps & shared_paths]
+        right = [j for j, gs in deep_g.items() if gs & shared_paths]
+        add_r, add_c, add_v = [], [], []
+        for i in left:
+            for j in right:
                 nested = 0
                 for path in deep_p[i] & deep_g[j]:
                     for _a, _b, mt, _sh in _best_pairing(pred_rows[i].arrays[path], gold_rows[j].arrays[path],
@@ -428,8 +405,8 @@ def exact_weights(pred_rows: Sequence[Row], gold_rows: Sequence[Row],
                         nested += mt
                 if nested:
                     add_r.append(i); add_c.append(j); add_v.append(float(nested))
-            if add_v:
-                W = (W + sp.csr_matrix((add_v, (add_r, add_c)), shape=(n, m), dtype=np.float64)).tocsr()
+        if add_v:
+            W = (W + sp.csr_matrix((add_v, (add_r, add_c)), shape=(n, m), dtype=np.float64)).tocsr()
     W.eliminate_zeros()
     return W
 
@@ -467,33 +444,28 @@ def _topk_dense(A: np.ndarray, B: np.ndarray, k: int,
     out_r: list[np.ndarray] = []
     out_c: list[np.ndarray] = []
     out_v: list[np.ndarray] = []
+    all_cols = np.arange(m, dtype=np.int32) if m <= k else None
     for start in range(0, n, chunk):
         end = min(start + chunk, n)
         sims = A[start:end] @ B.T
-        if m <= k:
-            for off in range(end - start):
-                row = sims[off]
-                keep = np.flatnonzero(row >= threshold) if threshold > 0.0 else np.flatnonzero(row > 0.0)
-                if threshold > 0.0 and len(keep) < int(np.count_nonzero(row > 0.0)):
-                    pruned = True
-                if len(keep):
-                    out_r.append(np.full(len(keep), start + off, dtype=np.int32))
-                    out_c.append(keep.astype(np.int32))
-                    out_v.append(row[keep].astype(np.float64))
-            continue
-        top = np.argpartition(-sims, k - 1, axis=1)[:, :k]
+        top = None if all_cols is not None else np.argpartition(-sims, k - 1, axis=1)[:, :k]
         for off in range(end - start):
             row = sims[off]
-            cols = top[off]
-            thresh = max(float(row[cols].min()), threshold)
-            ties = np.flatnonzero(row >= thresh - _FLOAT32_TIE_EPS)
-            if len(ties) <= cap:
-                picked = ties
+            if all_cols is not None:
+                picked = all_cols
             else:
-                strictly_above = np.flatnonzero(row > thresh + _FLOAT32_TIE_EPS)
-                at_boundary = np.flatnonzero((row >= thresh - _FLOAT32_TIE_EPS) & (row <= thresh + _FLOAT32_TIE_EPS))
-                # Deterministic tie-break by sorted column index preserves P2 permutation invariance.
-                picked = np.concatenate([strictly_above, at_boundary[:max(cap - len(strictly_above), 0)]])
+                assert top is not None
+                thresh = max(float(row[top[off]].min()), threshold)
+                ties = np.flatnonzero(row >= thresh - _FLOAT32_TIE_EPS)
+                if len(ties) <= cap:
+                    picked = ties
+                else:
+                    strictly_above = np.flatnonzero(row > thresh + _FLOAT32_TIE_EPS)
+                    at_boundary = np.flatnonzero(
+                        (row >= thresh - _FLOAT32_TIE_EPS) & (row <= thresh + _FLOAT32_TIE_EPS)
+                    )
+                    # Deterministic tie-break by sorted column index preserves P2 permutation invariance.
+                    picked = np.concatenate([strictly_above, at_boundary[:max(cap - len(strictly_above), 0)]])
             vals = row[picked]
             keep = vals >= threshold if threshold > 0.0 else vals > 0.0
             picked, vals = picked[keep], vals[keep]
@@ -538,8 +510,7 @@ def top_k_embed(
     if not 0.0 <= threshold <= 1.0:
         raise ValueError(f"threshold must be in [0, 1], got {threshold!r}")
 
-    def _stage(pred_rows: Sequence[Row], gold_rows: Sequence[Row],
-               support: sp.csr_matrix | None, inexact: list[int]) -> sp.csr_matrix:
+    def _stage(pred_rows: Sequence[Row], gold_rows: Sequence[Row], inexact: list[int]) -> sp.csr_matrix:
         n, m = len(pred_rows), len(gold_rows)
         if not n or not m:
             return sp.csr_matrix((n, m), dtype=np.float64)
@@ -548,17 +519,9 @@ def top_k_embed(
         ep, eg = vecs[:n], vecs[n:]
         r1, c1, v1, p1 = _topk_dense(ep, eg, k, threshold)
         c2, r2, v2, p2 = _topk_dense(eg, ep, k, threshold)
-        W = _csr_from_max(n, m, np.concatenate([r1, r2]), np.concatenate([c1, c2]), np.concatenate([v1, v2]))
         if p1 or p2:
             inexact.append(max(n, m))
-        if support is not None:
-            mask = support.tocsr().copy()
-            mask.eliminate_zeros()
-            if mask.nnz:
-                mask.data[:] = 1.0
-            W = W.multiply(mask).tocsr()
-            W.eliminate_zeros()
-        return W
+        return _csr_from_max(n, m, np.concatenate([r1, r2]), np.concatenate([c1, c2]), np.concatenate([v1, v2]))
 
     return _stage
 
@@ -588,31 +551,19 @@ def column_sim(
 
     Prices flat `named` columns at this depth (not nested arrays). When `skip_exact=True`, zeroes out pairs
     whose `values.canon_key` already agrees so `add(exact_weights, column_sim(..., skip_exact=True))` never
-    double-counts exact matches. When `support is not None`, evaluates only unique values touched by `support`
-    in `O(|support|)` memory."""
-    def _stage(pred_rows: Sequence[Row], gold_rows: Sequence[Row],
-               support: sp.csr_matrix | None, inexact: list[int]) -> sp.csr_matrix:
+    double-counts exact matches."""
+    def _stage(pred_rows: Sequence[Row], gold_rows: Sequence[Row], inexact: list[int]) -> sp.csr_matrix:
         n, m = len(pred_rows), len(gold_rows)
-        rs, cs = (_support_coords(support) if support is not None else (None, None))
-        if rs is not None and len(rs) == 0:
-            return sp.csr_matrix((n, m), dtype=np.float64)
-
-        active_p = set(rs.tolist()) if rs is not None else None
-        active_g = set(cs.tolist()) if cs is not None else None
         p_cols: dict[Address, list[tuple[int, Any]]] = defaultdict(list)
         g_cols: dict[Address, list[tuple[int, Any]]] = defaultdict(list)
         for i, r in enumerate(pred_rows):
-            if active_p is None or i in active_p:
-                for a, v in _raw(r).items():
-                    p_cols[a].append((i, v))
+            for a, v in r.raw.items():
+                p_cols[a].append((i, v))
         for j, r in enumerate(gold_rows):
-            if active_g is None or j in active_g:
-                for a, v in _raw(r).items():
-                    g_cols[a].append((j, v))
+            for a, v in r.raw.items():
+                g_cols[a].append((j, v))
 
-        total = sp.csr_matrix((n, m), dtype=np.float64) if rs is None else None
-        edge_scores = np.zeros(len(rs), dtype=np.float64) if rs is not None else None
-
+        total = sp.csr_matrix((n, m), dtype=np.float64)
         for a in set(p_cols) & set(g_cols):
             u_p, pr_ids, pu_ids = _encode_unique(p_cols[a])
             u_g, gr_ids, gu_ids = _encode_unique(g_cols[a])
@@ -634,35 +585,15 @@ def column_sim(
                             S_mat[i, by_gc[ck]] = 0.0
                 if needs_neg_zero:
                     S_mat[S_mat < 0.0] = 0.0
+            S_sp = sp.csr_matrix(S_mat)
+            if S_sp.nnz:
+                I_p = sp.csr_matrix((np.ones(len(pr_ids)), (pr_ids, pu_ids)), shape=(n, len(u_p)))
+                I_g = sp.csr_matrix((np.ones(len(gr_ids)), (gr_ids, gu_ids)), shape=(m, len(u_g)))
+                total = total + (I_p @ S_sp @ I_g.T)
 
-            if rs is None:
-                S_sp = sp.csr_matrix(S_mat)
-                if S_sp.nnz:
-                    I_p = sp.csr_matrix((np.ones(len(pr_ids)), (pr_ids, pu_ids)), shape=(n, len(u_p)))
-                    I_g = sp.csr_matrix((np.ones(len(gr_ids)), (gr_ids, gu_ids)), shape=(m, len(u_g)))
-                    assert total is not None
-                    total = total + (I_p @ S_sp @ I_g.T)
-            else:
-                p_lookup = np.full(n, -1, dtype=np.int32)
-                p_lookup[pr_ids] = pu_ids
-                g_lookup = np.full(m, -1, dtype=np.int32)
-                g_lookup[gr_ids] = gu_ids
-                pi_u, gi_u = p_lookup[rs], g_lookup[cs]
-                both = (pi_u >= 0) & (gi_u >= 0)
-                if both.any():
-                    assert edge_scores is not None
-                    edge_scores[both] += S_mat[pi_u[both], gi_u[both]]
-
-        if rs is None:
-            assert total is not None
-            total = total.tocsr()
-            total.eliminate_zeros()
-            return total
-        assert edge_scores is not None
-        keep = edge_scores > 0.0
-        W = sp.csr_matrix((edge_scores[keep], (rs[keep], cs[keep])), shape=(n, m), dtype=np.float64)
-        W.eliminate_zeros()
-        return W
+        total = total.tocsr()
+        total.eliminate_zeros()
+        return total
 
     return _stage
 
@@ -672,24 +603,20 @@ def add(*stages: Stage) -> Stage:
     if not stages:
         raise ValueError("add requires at least one stage")
 
-    def _stage(pred_rows: Sequence[Row], gold_rows: Sequence[Row],
-               support: sp.csr_matrix | None, inexact: list[int]) -> sp.csr_matrix:
-        out = stages[0](pred_rows, gold_rows, support, inexact).tocsr()
+    def _stage(pred_rows: Sequence[Row], gold_rows: Sequence[Row], inexact: list[int]) -> sp.csr_matrix:
+        out = stages[0](pred_rows, gold_rows, inexact).tocsr()
         for stage in stages[1:]:
-            out = (out + stage(pred_rows, gold_rows, support, inexact).tocsr()).tocsr()
+            out = (out + stage(pred_rows, gold_rows, inexact).tocsr()).tocsr()
         out.eliminate_zeros()
         return out
 
     return _stage
 
 
-def pair_pipeline(*stages: Stage, peel_exact: bool = True) -> Pairer:
-    """Composable row pairer: exact-row peeling -> chained sparse-weight stages -> sparse Hungarian.
+def pair_pipeline(stage: Stage = exact_weights, *, peel_exact: bool = True) -> Pairer:
+    """Composable row pairer: exact-row peeling -> sparse-weight `stage` -> sparse Hungarian.
 
-    Each stage takes `(pred_rows, gold_rows, support, inexact)` and returns a sparse `(N, M)` weight matrix,
-    which becomes `support` for the next stage. With no stages, defaults to `exact_weights`."""
-    chosen = stages if stages else (exact_weights,)
-
+    `stage` takes `(pred_rows, gold_rows, inexact)` and returns a sparse `(N, M)` weight matrix."""
     def _pair(pred: dict[Hashable, Row], gold: dict[Hashable, Row]) -> tuple[list[tuple[Hashable, Hashable]], list[int]]:
         if not pred or not gold:
             return [], []
@@ -702,16 +629,11 @@ def pair_pipeline(*stages: Stage, peel_exact: bool = True) -> Pairer:
 
         pi = sorted(rem_p, key=lambda i: (rem_p[i].key, serialize_row(rem_p[i])))
         gi = sorted(rem_g, key=lambda j: (rem_g[j].key, serialize_row(rem_g[j])))
-        p_rows = [rem_p[i] for i in pi]
-        g_rows = [rem_g[j] for j in gi]
         inexact: list[int] = []
-        support: sp.csr_matrix | None = None
-        for stage in chosen:
-            support = stage(p_rows, g_rows, support, inexact)
-            if support.nnz == 0:
-                return peeled, inexact
-        assert support is not None
-        solved, _, _ = OM.sparse_pairs(pi, gi, support)
+        W = stage([rem_p[i] for i in pi], [rem_g[j] for j in gi], inexact)
+        if W.nnz == 0:
+            return peeled, inexact
+        solved, _, _ = OM.sparse_pairs(pi, gi, W)
         return peeled + solved, inexact
 
     return _pair

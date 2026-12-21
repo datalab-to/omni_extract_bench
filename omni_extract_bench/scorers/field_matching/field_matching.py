@@ -127,7 +127,8 @@ class FuzzyMatching(FieldMatching):
     - `min_length=10`: short strings stay exact so 1-char edits (like `Backing` vs `Packing`) don't match.
 
     In `align='fuzzy'` mode, fuzzy column weights are binary (`1.0` where a pair passes the leaf matcher,
-    `0.0` otherwise), so row weights stay exact integer leaf-match counts."""
+    `0.0` otherwise), so row weights stay exact integer leaf-match counts on flat columns (nested arrays use
+    exact canonical counts)."""
 
     name: ClassVar[str] = "fuzzy_matching"
     threshold: float = 0.85
@@ -150,13 +151,13 @@ class FuzzyMatching(FieldMatching):
 
     def matcher(self) -> matchers.Matcher:
         fn, _ = _rapidfuzz(self.metric)
-        cutoff = self.threshold * 100.0
         # Compare in rapidfuzz's native [0, 100] scale so matcher() and aligner() never disagree on rounding.
         return matchers.any_of(
             matchers.exact,
             matchers.fuzzy(
                 self.threshold,
-                score_fn=lambda a, b: (1.0 if float(fn(a, b)) >= cutoff else 0.0),
+                score_fn=fn,
+                scale=100.0,
                 text_only=self.text_only,
                 same_digits=self.same_digits,
                 min_length=self.min_length,
@@ -282,32 +283,20 @@ def _load_rubric(value: Any) -> str:
     plain non-empty text so `options()` and cache keys always reflect the exact rubric contents."""
     if not isinstance(value, (str, Path)):
         raise ValueError(f"rubric must be a non-empty string or file path, got {type(value).__name__}")
-    if isinstance(value, Path):
-        p = value.expanduser()
-        if not p.is_file():
-            raise ValueError(f"rubric file {value} does not exist or is not a file")
-        text = p.read_text(encoding="utf-8-sig").strip()
+    path = value if isinstance(value, Path) else (
+        Path(value.strip()) if ("\n" not in value and value.strip().lower().endswith(_RUBRIC_SUFFIXES)) else None
+    )
+    if path is not None:
+        resolved = path.expanduser()
+        if not resolved.is_file():
+            raise ValueError(f"rubric file {value!r} does not exist or is not a file")
+        text = resolved.read_text(encoding="utf-8-sig").strip()
         if not text:
-            raise ValueError(f"rubric file {value} is empty")
+            raise ValueError(f"rubric file {value!r} is empty")
         return text
+    assert isinstance(value, str)
     if not value.strip():
         raise ValueError("rubric must be a non-empty string or file path")
-    if "\n" not in value:
-        stripped = value.strip()
-        p = Path(stripped).expanduser()
-        if p.is_file():
-            text = p.read_text(encoding="utf-8-sig").strip()
-            if not text:
-                raise ValueError(f"rubric file {stripped!r} is empty")
-            return text
-        looks_like_path = (
-            stripped.lower().endswith(_RUBRIC_SUFFIXES)
-            or stripped.startswith(("/", "./", "../", "~/"))
-        )
-        if looks_like_path:
-            raise ValueError(
-                f"rubric path {stripped!r} does not exist; pass an existing .md/.txt file or inline rubric text"
-            )
     return value
 
 
@@ -365,14 +354,6 @@ def _required_key_env(base_url: str) -> str:
     return "OPENROUTER_API_KEY" if "openrouter.ai" in base_url else "OPENAI_API_KEY"
 
 
-def _api_key(base_url: str) -> str:
-    env = _required_key_env(base_url)
-    key = os.environ.get(env)
-    if not key:
-        raise PermissionError(f"LLMMatching requires {env} in the environment for {base_url}")
-    return key
-
-
 @functools.cache
 def _cached_openai_client(base_url: str, key: str):
     import openai
@@ -388,7 +369,11 @@ def _openai_client(base_url: str):
             "LLMMatching requires the `openai` package; install it with "
             "`pip install 'omni-extract-bench[harness]'` or `pip install openai`"
         ) from None
-    return _cached_openai_client(base_url, _api_key(base_url))
+    env = _required_key_env(base_url)
+    key = os.environ.get(env)
+    if not key:
+        raise PermissionError(f"LLMMatching requires {env} in the environment for {base_url}")
+    return _cached_openai_client(base_url, key)
 
 
 def _is_int(v: Any) -> bool:
@@ -485,35 +470,50 @@ def _is_token_length_400(exc: Exception) -> bool:
     return any(tok in msg for tok in ("token", "context length", "maximum", "too long", "input length"))
 
 
+class _OpenAICompatible[T](adapter.Adapter[T]):
+    """Shared env-key and retry defaults for OpenAI-compatible judge and embedding adapters."""
+
+    keys: ClassVar[tuple[str, ...]] = ("OPENROUTER_API_KEY",)
+    backoff: ClassVar[tuple[float, ...]] = (2.0, 5.0, 15.0)
+    base_url: str = DEFAULT_LLM_BASE_URL
+
+    def missing_keys(self) -> list[str]:
+        env = _required_key_env(self.base_url)
+        return [] if os.environ.get(env) else [env]
+
+
 @dataclasses.dataclass(frozen=True)
-class LLMJudge(adapter.Adapter[Sequence[dict[str, Any]]]):
+class LLMJudge(_OpenAICompatible[Sequence[dict[str, Any]]]):
     """OpenAI-compatible binary leaf-judge adapter (OpenRouter by default), called via `scorer.ask` so
     omni-bench-core handles pre-flight key checks, retries, and real token/USD cost accounting.
 
-    Pass a custom `rubric` (system prompt) and `model`, or subclass `adapter.Adapter` to bring your own judge."""
+    `rubric` is plain prompt text (pass a `.md`/`.txt` file path to `LLMMatching(rubric=...)`)."""
 
     name: ClassVar[str] = "llm_judge"
-    keys: ClassVar[tuple[str, ...]] = ("OPENROUTER_API_KEY",)
-    backoff: ClassVar[tuple[float, ...]] = (2.0, 5.0, 15.0)
 
     model: str = DEFAULT_LLM_MODEL
-    rubric: str | Path | None = None
+    rubric: str | None = None
     base_url: str = DEFAULT_LLM_BASE_URL
     reasoning_effort: str | None = "low"
     scale: str = "binary"
     min_score: int = 4
 
     def __post_init__(self) -> None:
+        if not isinstance(self.model, str) or not self.model:
+            raise ValueError(f"model must be a non-empty string, got {self.model!r}")
+        if not isinstance(self.base_url, str) or not self.base_url:
+            raise ValueError(f"base_url must be a non-empty string, got {self.base_url!r}")
+        if self.reasoning_effort is not None and not isinstance(self.reasoning_effort, str):
+            raise ValueError(f"reasoning_effort must be a string or None, got {self.reasoning_effort!r}")
         if self.scale not in _JUDGE_SCALES:
             raise ValueError(f"scale must be one of {_JUDGE_SCALES}, got {self.scale!r}")
         if not _is_int(self.min_score) or not 1 <= self.min_score <= 5:
             raise ValueError(f"min_score must be an integer 1..5, got {self.min_score!r}")
         default_rubric = DEFAULT_RUBRIC_1_5 if self.scale == "1-5" else DEFAULT_RUBRIC
-        object.__setattr__(self, "rubric", _load_rubric(default_rubric if self.rubric is None else self.rubric))
-
-    def missing_keys(self) -> list[str]:
-        env = _required_key_env(self.base_url)
-        return [] if os.environ.get(env) else [env]
+        text = default_rubric if self.rubric is None else self.rubric
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("rubric must be a non-empty string")
+        object.__setattr__(self, "rubric", text)
 
     def call(self, items: Sequence[dict[str, Any]], *, timeout: float) -> adapter.Call:
         import openai
@@ -567,19 +567,13 @@ _EMBED_TRUNCATE_CAPS = (_EMBED_MAX_CHARS, 1500, 500)
 
 
 @dataclasses.dataclass(frozen=True)
-class RowEmbedder(adapter.Adapter[Sequence[str]]):
+class RowEmbedder(_OpenAICompatible[Sequence[str]]):
     """OpenAI-compatible embedding adapter (OpenRouter by default), called via `scorer.ask` with cost tracking."""
 
     name: ClassVar[str] = "row_embedder"
-    keys: ClassVar[tuple[str, ...]] = ("OPENROUTER_API_KEY",)
-    backoff: ClassVar[tuple[float, ...]] = (2.0, 5.0, 15.0)
 
     model: str = DEFAULT_EMBED_MODEL
     base_url: str = DEFAULT_LLM_BASE_URL
-
-    def missing_keys(self) -> list[str]:
-        env = _required_key_env(self.base_url)
-        return [] if os.environ.get(env) else [env]
 
     def call(self, texts: Sequence[str], *, timeout: float) -> adapter.Call:
         import openai
@@ -705,8 +699,9 @@ class LLMMatching(FieldMatching):
     """Field matching with an LLM binary leaf judge (via `omni_bench_core.scorer.ask`) and a hybrid exact +
     dense-vector row aligner (`openai/text-embedding-3-small`).
 
-    - Slot in any model and prompt via `model` and `rubric` (default: `DEFAULT_RUBRIC`, where each field's
-      schema `description` is the source of truth), or pass a custom `adapter.Adapter` via `judge=...`;
+    - Slot in any model, scale (`"binary"` or `"1-5"`), and rubric (inline text or `.md`/`.txt` file path;
+      default: `DEFAULT_RUBRIC` / `DEFAULT_RUBRIC_1_5`), or subclass and override `judge_adapter()` to bring
+      a custom `omni_bench_core.adapter.Adapter`;
     - Exact canonical matches (`values.canon_key`) short-circuit before calling the LLM;
     - Identical rows are peeled in `O(N + M)` before calling the embedder;
     - `align='embed'` (default) aligns remaining rows via `exact_weights + top_k_embed` (`O(N + M)` embed
@@ -732,25 +727,15 @@ class LLMMatching(FieldMatching):
     batch_workers: int = 4
     reasoning_effort: str | None = "low"
     timeout: float = 120.0
-    judge: adapter.Adapter | None = None
 
     def __post_init__(self) -> None:
-        if not isinstance(self.model, str) or not self.model:
-            raise ValueError(f"model must be a non-empty string, got {self.model!r}")
-        if self.scale not in _JUDGE_SCALES:
-            raise ValueError(f"scale must be one of {_JUDGE_SCALES}, got {self.scale!r}")
-        if not _is_int(self.min_score) or not 1 <= self.min_score <= 5:
-            raise ValueError(f"min_score must be an integer 1..5, got {self.min_score!r}")
-        default_rubric = DEFAULT_RUBRIC_1_5 if self.scale == "1-5" else DEFAULT_RUBRIC
-        object.__setattr__(self, "rubric", _load_rubric(default_rubric if self.rubric is None else self.rubric))
-        if not isinstance(self.base_url, str) or not self.base_url:
-            raise ValueError(f"base_url must be a non-empty string, got {self.base_url!r}")
+        if self.rubric is not None:
+            object.__setattr__(self, "rubric", _load_rubric(self.rubric))
+        judge = self.judge_adapter()
+        if self.rubric is None and isinstance(judge, LLMJudge):
+            object.__setattr__(self, "rubric", judge.rubric)
         if self.embed_model is not None and (not isinstance(self.embed_model, str) or not self.embed_model):
             raise ValueError(f"embed_model must be a non-empty string or None, got {self.embed_model!r}")
-        if self.reasoning_effort is not None and not isinstance(self.reasoning_effort, str):
-            raise ValueError(f"reasoning_effort must be a string or None, got {self.reasoning_effort!r}")
-        if self.judge is not None and not isinstance(self.judge, adapter.Adapter):
-            raise ValueError(f"judge must be an omni_bench_core.adapter.Adapter or None, got {type(self.judge).__name__}")
         if not _is_num(self.timeout) or float(self.timeout) <= 0.0:
             raise ValueError(f"timeout must be a positive number, got {self.timeout!r}")
         if self.align not in ("embed", "exact"):
@@ -767,12 +752,10 @@ class LLMMatching(FieldMatching):
             raise ValueError(f"batch_workers must be at least 1, got {self.batch_workers!r}")
 
     def judge_adapter(self) -> adapter.Adapter:
-        """The judge adapter: the caller's custom `judge`, or `LLMJudge` configured from this scorer's fields."""
-        if self.judge is not None:
-            return self.judge
+        """The judge adapter; override in a subclass to use a custom `omni_bench_core.adapter.Adapter`."""
         return LLMJudge(
             model=self.model,
-            rubric=self.rubric,
+            rubric=self.rubric if isinstance(self.rubric, str) else None,
             base_url=self.base_url,
             reasoning_effort=self.reasoning_effort,
             scale=self.scale,
@@ -790,18 +773,16 @@ class LLMMatching(FieldMatching):
         if missing:
             raise PermissionError(f"{self.name} requires {', '.join(missing)} in the environment")
 
-    def matcher(self, *, _costs: list[adapter.Cost] | None = None) -> matchers.Matcher:
-        costs = _costs if _costs is not None else []
+    def _matcher(self, costs: list[adapter.Cost]) -> matchers.Matcher:
         ask = _ask_judge(self.judge_adapter(), self.timeout, costs)
         return matchers.any_of(
             matchers.exact,
             matchers.dedup(matchers.batched(ask, self.leaf_batch_size, max_workers=self.batch_workers)),
         )
 
-    def aligner(self, *, _costs: list[adapter.Cost] | None = None) -> pairing.Pairer:
+    def _aligner(self, costs: list[adapter.Cost]) -> pairing.Pairer:
         if self.align == "exact":
             return pairing.pair_exact
-        costs = _costs if _costs is not None else []
         embed_fn = _ask_embedder(self.embedder_adapter(), self.timeout, costs)
         hybrid = pairing.add(
             pairing.exact_weights,
@@ -814,6 +795,12 @@ class LLMMatching(FieldMatching):
         )
         return pairing.pair_pipeline(hybrid)
 
+    def matcher(self) -> matchers.Matcher:
+        return self._matcher([])
+
+    def aligner(self) -> pairing.Pairer:
+        return self._aligner([])
+
     def score_document(self, pred: dict[str, Any] | None, gold_doc: dict[str, Any], schema: dict[str, Any],
                        *, order_matters: bool | Iterable[str] = (), verdicts: bool = False) -> dict[str, Any]:
         self._check_keys()
@@ -821,15 +808,14 @@ class LLMMatching(FieldMatching):
         embed_costs: list[adapter.Cost] = []
         got = compare.score(
             pred, gold_doc, schema, order_matters=order_matters, verdicts=verdicts,
-            matcher=self.matcher(_costs=judge_costs),
-            aligner=self.aligner(_costs=embed_costs),
+            matcher=self._matcher(judge_costs),
+            aligner=self._aligner(embed_costs),
         )
         return {**got, **_cost_fields(judge_costs, embed_costs)}
 
     def score_failure(self, gold: Gold) -> scorer.Score:
-        got = compare.score(None, gold.extraction, gold.schema, verdicts=True)
-        verdicts = [v._asdict() for v in got.pop("verdicts")]
-        return scorer.Score({**got, **_cost_fields([], [])}, verdicts)
+        base = super().score_failure(gold)
+        return base._replace(result={**base.result, **_cost_fields([], [])})
 
     def summarize(self, lines: Sequence[scorer.Line]) -> scorer.Summary:
         base = super().summarize(lines)

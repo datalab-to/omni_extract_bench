@@ -87,23 +87,23 @@ def optimal_pairs(pred_rows, gt_rows, weight=None, weights=None):
     A, B = (gt_rows, pred_rows) if transposed else (pred_rows, gt_rows)
     if weights is not None:
         arr = _np.asarray(weights, dtype=float)
-        mat = (arr.T if transposed else arr).copy()
-        if not _np.all(_np.isfinite(mat)):
+        if not _np.all(_np.isfinite(arr)):
             raise ValueError("weight matrix contains NaN or Inf; filter or sanitize scores before matching")
-        mat[mat <= 0.0] = 0.0
+        cost = _np.maximum(arr.T if transposed else arr, 0.0)
     else:
         if weight is None:
             raise ValueError("optimal_pairs requires either `weight` or `weights`")
-        mat = _np.empty((len(A), len(B)), dtype=float)
+        cost = _np.empty((len(A), len(B)), dtype=float)
         for ia, a in enumerate(A):
-            row = mat[ia]
+            row = cost[ia]
             for jb, b in enumerate(B):
                 v = float(weight(a, b) if not transposed else weight(b, a))
                 row[jb] = v if v > 0.0 else 0.0
-    rows, cols = optimize.linear_sum_assignment(_np.negative(mat))
+    _np.negative(cost, out=cost)
+    rows, cols = optimize.linear_sum_assignment(cost)
     pairs, used_p, used_g = [], set(), set()
     for ia, jb in zip(rows.tolist(), cols.tolist(), strict=True):
-        if mat[ia, jb] <= 0.0:
+        if cost[ia, jb] >= 0.0:
             continue
         a, b = A[ia], B[jb]
         p_idx, g_idx = (jb, ia) if transposed else (ia, jb)

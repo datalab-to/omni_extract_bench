@@ -19,13 +19,10 @@ malformed gold raises a `ValueError`. The public functions are imported here, so
 from . import compare, documents, matchers, matching, pairing, recognise, values
 from .compare import Verdict, score
 from .documents import INDEX, KEY, format_node, is_open_map, node_key, resolve_refs, show, unwrap_schema
-from .field_matching import (DEFAULT_RUBRIC, DEFAULT_RUBRIC_1_5, FieldMatching, FuzzyMatching, Gold,
-                             LLMJudge, LLMMatching, RowEmbedder, check, gold, summarize)
-from .matchers import Decision, LeafPair
-from .pairing import align, pair_pipeline
+from .field_matching import FieldMatching, FuzzyMatching, Gold, LLMMatching, check, gold, summarize
+from .pairing import align
 
-__all__ = ["DEFAULT_RUBRIC", "DEFAULT_RUBRIC_1_5", "INDEX", "KEY", "Decision", "FieldMatching",
-           "FuzzyMatching", "Gold", "LLMJudge", "LLMMatching", "LeafPair", "RowEmbedder", "Verdict",
-           "align", "check", "compare", "documents", "format_node", "gold", "is_open_map", "matchers",
-           "matching", "node_key", "pair_pipeline", "pairing", "recognise", "resolve_refs", "score", "show",
-           "summarize", "unwrap_schema", "values"]
+__all__ = ["INDEX", "KEY", "FieldMatching", "FuzzyMatching", "Gold", "LLMMatching", "Verdict", "align",
+           "check", "compare", "documents", "format_node", "gold", "is_open_map", "matchers", "matching",
+           "node_key", "pairing", "recognise", "resolve_refs", "score", "show", "summarize",
+           "unwrap_schema", "values"]

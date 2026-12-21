@@ -146,11 +146,11 @@ report("and the scalar function was still called for those pairs",
 
 print("\nNesting one side never had is not nesting")
 addr_tag = (("k", "tag"),)
-inner = sc.Row(named={(("k", "z"),): "v"}, arrays={}, key=())
-gold_rows = {i: sc.Row(named={addr_tag: f"g{i}"}, arrays={}, key=(f"g{i}",))
+inner = sc.Row(named={(("k", "z"),): "v"}, arrays={}, key=(), raw={(("k", "z"),): "v"})
+gold_rows = {i: sc.Row(named={addr_tag: f"g{i}"}, arrays={}, key=(f"g{i}",), raw={addr_tag: f"g{i}"})
              for i in range(6)}
 pred_rows = {i: sc.Row(named={addr_tag: f"g{i}"},
-                       arrays={(("k", "extra"),): {0: inner}}, key=(f"g{i}",))
+                       arrays={(("k", "extra"),): {0: inner}}, key=(f"g{i}",), raw={addr_tag: f"g{i}"})
              for i in range(6)}
 calls = {"n": 0}
 real_worth = sc._worth_if_paired
@@ -196,11 +196,12 @@ report("a block smaller than the threshold is not vectorised",
        sc._pair_weights({}, {}, [], [], 3, None) is None)
 import scipy.sparse as _sp                                                  # noqa: E402
 
-flat_p = {i: sc.Row(named={(("k", "t"),): f"v{i%3}"}, arrays={}, key=(i,)) for i in range(6)}
-flat_g = {i: sc.Row(named={(("k", "t"),): f"v{i%3}"}, arrays={}, key=(i,)) for i in range(6)}
+flat_p = {i: sc.Row(named={(("k", "t"),): f"v{i%3}"}, arrays={}, key=(i,), raw={(("k", "t"),): f"v{i%3}"}) for i in range(6)}
+flat_g = {i: sc.Row(named={(("k", "t"),): f"v{i%3}"}, arrays={}, key=(i,), raw={(("k", "t"),): f"v{i%3}"}) for i in range(6)}
 nest_p = {i: sc.Row(named={(("k", "t"),): f"v{i%3}"},
                     arrays={(("k", "x"),): {0: sc.Row(named={(("k", "z"),): "1"},
-                                                      arrays={}, key=())}}, key=(i,))
+                                                      arrays={}, key=(), raw={(("k", "z"),): "1"})}},
+                    key=(i,), raw={(("k", "t"),): f"v{i%3}"})
           for i in range(6)}
 saved_max, saved_min = sc.MAX_VECTOR_CELLS, sc.MIN_VECTOR_CELLS
 sc.MAX_VECTOR_CELLS, sc.MIN_VECTOR_CELLS = 0, 1
@@ -218,8 +219,8 @@ finally:
     sc.MAX_VECTOR_CELLS, sc.MIN_VECTOR_CELLS = saved_max, saved_min
 
 addr = (("k", "a"),)
-plain = sc.Row(named={addr: "x"}, arrays={}, key=())
-odd = sc.Row(named={addr: ["not", "hashable"]}, arrays={}, key=())
+plain = sc.Row(named={addr: "x"}, arrays={}, key=(), raw={addr: "x"})
+odd = sc.Row(named={addr: ["not", "hashable"]}, arrays={}, key=(), raw={addr: ["not", "hashable"]})
 saved_min = sc.MIN_VECTOR_CELLS
 sc.MIN_VECTOR_CELLS = 1
 try:

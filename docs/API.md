@@ -151,9 +151,10 @@ For custom binary similarity functions and decoupled row alignment on dense tabl
 
 - `matchers`: compose binary leaf predicates with `exact`, `fuzzy`, `any_of`, `dedup`, and
   `batched(..., max_workers=...)`;
-- `pairing.pair_pipeline(*stages, peel_exact=True)`: chains sparse-weight stages
-  (`exact_weights`, `top_k_embed`, `column_sim`, `add`) after `O(N + M)` exact-row peeling and solves with
-  exact Hungarian;
+- `pairing.pair_pipeline(stage=exact_weights, peel_exact=True)`: runs a sparse-weight stage
+  (`exact_weights`, `top_k_embed`, `column_sim`, or their sum via `add(...)`) after `O(N + M)` exact-row
+  peeling and solves with exact Hungarian (note that `top_k_embed` marks `matching_exact=False` whenever
+  candidate pruning drops a positive cosine edge);
 - `compare.align_document(...) -> Aligned` and `compare.score_aligned(aligned, decisions, ...)`: two-phase
   split of `score` at the alignment/judging boundary for cross-document batching (e.g. `Scorer.score_all`),
   corpus deduplication, or cost preview outside the scorer; and
@@ -161,12 +162,12 @@ For custom binary similarity functions and decoupled row alignment on dense tabl
   `field_matching` scores):
   - `FuzzyMatching(threshold=0.85, metric="ratio", align="fuzzy", text_only=True, same_digits=True, min_length=10)`
     (OCR-tolerance diagnostic; requires `omni-extract-bench[fuzzy]` for deterministic `rapidfuzz` scores); and
-  - `LLMMatching(model="openai/gpt-6-luna", rubric=None, scale="binary", min_score=4, base_url="https://openrouter.ai/api/v1", embed_model="openai/text-embedding-3-small", align="embed", top_k=15, embed_threshold=0.55, leaf_batch_size=20, batch_workers=4, reasoning_effort="low", timeout=120.0, judge=None)`
+  - `LLMMatching(model="openai/gpt-6-luna", rubric=None, scale="binary", min_score=4, base_url="https://openrouter.ai/api/v1", embed_model="openai/text-embedding-3-small", align="embed", top_k=15, embed_threshold=0.55, leaf_batch_size=20, batch_workers=4, reasoning_effort="low", timeout=120.0)`
     (uses `omni_bench_core.scorer.ask` with `LLMJudge` / `RowEmbedder` adapters, reads `OPENROUTER_API_KEY`
     for OpenRouter or `OPENAI_API_KEY` for other `base_url`s, tracks original-grading USD when reported by
     the provider plus token counts across cache hits, supports `scale="1-5"` snapped to binary at `min_score`
-    with `[score/5]` recorded in `Verdict.note`, and accepts any inline `rubric` string, `.md`/`.txt` rubric
-    file path, or custom `judge` adapter).
+    with `[score/5]` recorded in `Verdict.note`, accepts any inline `rubric` string or `.md`/`.txt` rubric
+    file path, and lets subclasses override `judge_adapter()` for a custom judge adapter).
 
 [`METRIC_SPEC.md`](./METRIC_SPEC.md) is the full specification.
 

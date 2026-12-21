@@ -10,8 +10,8 @@ import numpy as np
 
 from . import matchers, pairing, values
 from .documents import (INDEX, KEY, Address, Leaves, _classify_extra, _document_arrays, _has_ref, _reading_order,
-                        _schema_arrays, descriptions, flatten, format_node, node_key, prep_ground_truth,
-                        prep_prediction, resolve_refs, schema_map, show)
+                        _schema_arrays, _schema_nodes, descriptions, flatten, format_node, node_key,
+                        prep_ground_truth, prep_prediction, resolve_refs, schema_map, show)
 from .pairing import align, pair_exact
 
 
@@ -126,7 +126,7 @@ def align_document(pred: Any, gold: Any, schema: Any,
     gold = prep_ground_truth(raw_gt)
     pred = prep_prediction(pred_raw)
     ordered = _resolve_order(order_matters, schema, (raw_gt, pred_raw, gold, pred))
-    schema_nodes = schema_map(schema)
+    smap = schema_map(schema)
     found_open: list[Address] = []
     gold_leaves = flatten(gold, schema, skipped=found_open, absent=absent)
     pred_leaves, inexact = align(
@@ -135,18 +135,14 @@ def align_document(pred: Any, gold: Any, schema: Any,
     skipped = tuple(sorted(set(found_open), key=_reading_order))
     shared = sorted(set(gold_leaves) & set(pred_leaves), key=_reading_order)
     pairs = tuple(
-        matchers.LeafPair(
-            a, pred_leaves[a], gold_leaves[a],
-            schema_nodes.get(node_key(a), matchers.EMPTY_SCHEMA),
-            descriptions(a, schema_nodes),
-        )
+        matchers.LeafPair(a, pred_leaves[a], gold_leaves[a], descriptions(a, smap))
         for a in shared
     )
     return Aligned(
         gold_leaves=gold_leaves,
         pred_leaves=pred_leaves,
         skipped=skipped,
-        slots=frozenset(schema_nodes),
+        slots=frozenset(_schema_nodes(schema)),
         ordered=ordered,
         inexact=tuple(inexact),
         pred_missing=pred_missing,

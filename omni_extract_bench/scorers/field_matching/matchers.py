@@ -13,8 +13,7 @@ from __future__ import annotations
 import concurrent.futures
 import difflib
 import re
-from collections.abc import Callable, Hashable, Mapping, Sequence
-from types import MappingProxyType
+from collections.abc import Callable, Hashable, Sequence
 from typing import Any, NamedTuple
 
 import numpy as np
@@ -22,18 +21,16 @@ import numpy as np
 from . import documents, recognise, values
 from .documents import Address
 
-EMPTY_SCHEMA: Mapping[str, Any] = MappingProxyType({})
 _THOUSANDS = re.compile(r"(?<=\d),(?=\d{3}(?:\D|$))")
 _NUM_RUN = re.compile(r"[+-]?\d+(?:\.\d+)?")
 
 
 class LeafPair(NamedTuple):
-    """One aligned pair of scalar values, with the address, schema node, and ancestor-to-leaf descriptions."""
+    """One aligned pair of scalar values, with its address and ancestor-to-leaf schema descriptions."""
 
     address: Address
     pred: Any
     gold: Any
-    schema: Mapping[str, Any] = EMPTY_SCHEMA
     descriptions: tuple[str, ...] = ()
 
 
@@ -141,14 +138,16 @@ def _default_sim(a: str, b: str) -> float:
 
 def fuzzy(threshold: float = 0.85, *,
           score_fn: Callable[[str, str], float] | None = None,
+          scale: float = 1.0,
           text_only: bool = False,
           same_digits: bool = False,
           min_length: int = 0) -> Matcher:
     """String similarity snapped to binary at `threshold` in `[0, 1]`.
 
-    Defaults to stdlib `difflib.SequenceMatcher.ratio`; pass a `score_fn` (such as RapidFuzz) for speed
-    and consistency. Precision guards: `text_only` excludes numbers/dates/times/alphanumeric codes,
-    `same_digits` requires equal `digit_runs`, and `min_length` keeps short strings exact.
+    Defaults to stdlib `difflib.SequenceMatcher.ratio`; pass a `score_fn` (such as RapidFuzz with
+    `scale=100.0`) for speed and exact cutoff parity. Precision guards: `text_only` excludes numbers, dates,
+    times, and alphanumeric codes; `same_digits` requires equal `digit_runs`; `min_length` keeps short
+    strings exact.
 
     >>> m = fuzzy(0.8)
     >>> [bool(d) for d in m([LeafPair((('k', 'n'),), 'Acme Corp', 'Acme Corps'),
@@ -157,9 +156,12 @@ def fuzzy(threshold: float = 0.85, *,
     """
     if not 0.0 <= threshold <= 1.0:
         raise ValueError(f"threshold must be in [0, 1], got {threshold!r}")
+    if scale <= 0.0:
+        raise ValueError(f"scale must be positive, got {scale!r}")
     if min_length < 0:
         raise ValueError(f"min_length must be non-negative, got {min_length!r}")
     sim = score_fn or _default_sim
+    cutoff = threshold * scale
 
     def _match(pairs: Sequence[LeafPair]) -> list[Decision]:
         out: list[Decision] = []
@@ -169,8 +171,8 @@ def fuzzy(threshold: float = 0.85, *,
             if a is None or b is None or (same_digits and digit_runs(a) != digit_runs(b)):
                 out.append(Decision(False))
                 continue
-            s = float(sim(a, b))
-            out.append(Decision(s >= threshold, f"sim={s:.3f}"))
+            raw = float(sim(a, b))
+            out.append(Decision(raw >= cutoff, f"sim={raw / scale:.3f}"))
         return out
 
     return _match
@@ -208,8 +210,6 @@ def any_of(*matchers: Matcher) -> Matcher:
 
 
 def _freeze(v: Any) -> Hashable:
-    if isinstance(v, (str, int, float, bool, type(None))):
-        return (type(v).__name__, v)
     try:
         hash(v)
         return (type(v).__name__, v)
@@ -217,27 +217,16 @@ def _freeze(v: Any) -> Hashable:
         return (type(v).__name__, repr(v))
 
 
-def _default_cache_key(p: LeafPair) -> Hashable:
-    return (documents.node_key(p.address), _freeze(p.pred), _freeze(p.gold))
-
-
-def dedup(matcher: Matcher, *, key: Callable[[LeafPair], Hashable] | None = None) -> Matcher:
-    """Deduplicates identical pairs within one batch call before calling `matcher`."""
-    key_fn = key or _default_cache_key
-
+def dedup(matcher: Matcher) -> Matcher:
+    """Deduplicates identical `(field, pred, gold)` pairs within one batch call before calling `matcher`."""
     def _match(pairs: Sequence[LeafPair]) -> list[Decision]:
         if not pairs:
             return []
-        keys = [key_fn(p) for p in pairs]
-        miss_keys: list[Hashable] = []
-        miss_pairs: list[LeafPair] = []
-        seen: set[Hashable] = set()
+        keys = [(documents.node_key(p.address), _freeze(p.pred), _freeze(p.gold)) for p in pairs]
+        first: dict[Hashable, LeafPair] = {}
         for k, p in zip(keys, pairs, strict=True):
-            if k not in seen:
-                seen.add(k)
-                miss_keys.append(k)
-                miss_pairs.append(p)
-        store = dict(zip(miss_keys, run(matcher, miss_pairs), strict=True))
+            first.setdefault(k, p)
+        store = dict(zip(first, run(matcher, list(first.values())), strict=True))
         return [store[k] for k in keys]
 
     return _match
@@ -255,11 +244,8 @@ def batched(matcher: Matcher, batch_size: int, *, max_workers: int = 1) -> Match
         if not pairs:
             return []
         chunks = [pairs[s:s + batch_size] for s in range(0, len(pairs), batch_size)]
-        if len(chunks) == 1 or max_workers <= 1:
-            out: list[Decision] = []
-            for chunk in chunks:
-                out.extend(run(matcher, chunk))
-            return out
+        if len(chunks) == 1 or max_workers == 1:
+            return [dec for chunk in chunks for dec in run(matcher, chunk)]
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_workers, len(chunks))) as pool:
             results = list(pool.map(lambda c: run(matcher, c), chunks))
         return [dec for res in results for dec in res]

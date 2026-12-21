@@ -18,21 +18,23 @@ from scipy import optimize
 
 from omni_extract_bench import cli
 from omni_extract_bench.scorers.field_matching import (
-    Decision,
     FuzzyMatching,
     Gold,
-    LLMJudge,
     LLMMatching,
-    LeafPair,
     compare,
     documents,
     matchers,
     matching,
-    pair_pipeline,
     pairing,
     score,
 )
 from omni_extract_bench.scorers.field_matching import field_matching as fm_mod
+
+Decision = matchers.Decision
+LeafPair = matchers.LeafPair
+LLMJudge = fm_mod.LLMJudge
+RowEmbedder = fm_mod.RowEmbedder
+pair_pipeline = pairing.pair_pipeline
 
 
 def _has_rapidfuzz() -> bool:
@@ -43,8 +45,8 @@ def _has_rapidfuzz() -> bool:
         return False
 
 
-def _pair(pred, gold, name="x", schema=None, descriptions=()):
-    return LeafPair(((documents.KEY, name),), pred, gold, schema or matchers.EMPTY_SCHEMA, descriptions)
+def _pair(pred, gold, name="x", descriptions=()):
+    return LeafPair(((documents.KEY, name),), pred, gold, descriptions)
 
 
 # --- schema_map & descriptions -------------------------------------------------
@@ -309,18 +311,6 @@ def test_column_sim_deduplicates_skips_exact_and_respects_support():
     assert res["accuracy"] == 1.0
     assert (1, 1) in seen_shapes and (3, 3) in seen_shapes
 
-    # With sparse support, column_sim only inspects active rows.
-    seen_sparse: list[tuple[int, int]] = []
-
-    def sparse_sim(u_p, u_g):
-        seen_sparse.append((len(u_p), len(u_g)))
-        return np.eye(len(u_p), len(u_g), dtype=np.float64)
-
-    only_row0 = lambda pr, gr, sup, inex: sp.csr_matrix(([1.0], ([0], [0])), shape=(len(pr), len(gr)))
-    res_sp = score(pred, gold, schema, aligner=pair_pipeline(only_row0, pairing.column_sim(sparse_sim)))
-    assert all(s == (1, 1) for s in seen_sparse)
-    assert res_sp["matched_rows"] <= 1
-
 
 def test_scalar_nested_arrays_and_permutation_invariance():
     schema = {"properties": {
@@ -456,11 +446,16 @@ def test_fuzzy_matching_guards_and_rapidfuzz_requirement():
     fm = FuzzyMatching(threshold=0.85, metric="ratio")
     s = fm.score(pred, Gold(gold, schema))
     by_addr = {documents.show(v["address"]): v["result"] for v in s.details}
+    notes_by_addr = {documents.show(v["address"]): v["note"] for v in s.details}
     for k in ("date", "ein", "amount", "patent", "vin", "vin_letter", "gstin", "invoice",
               "code", "short_word", "temp", "dosage", "frac", "timestamp", "lines[0].val"):
         assert by_addr[k] == "misread", f"expected {k} to stay misread, got {by_addr[k]}"
     for k in ("coord", "prose", "lines[0].name", "lines[1].name"):
         assert by_addr[k] == "matched"
+    # Verdict notes report the real rapidfuzz similarity in [0, 1], not a snapped 1.000/0.000.
+    prose_note = notes_by_addr["prose"]
+    assert prose_note is not None and prose_note.startswith("sim=")
+    assert 0.85 <= float(prose_note.split("=")[1]) < 1.0
 
 
 def test_oeb_score_grade_and_configure_validation(tmp_path, capsys):
@@ -475,8 +470,8 @@ def test_oeb_score_grade_and_configure_validation(tmp_path, capsys):
         cli.build_scorers(["llm_matching"], '{"top_k": "not-an-int"}')
     with pytest.raises(ValueError, match="embed_model"):
         cli.build_scorers(["llm_matching"], '{"embed_model": 123}')
-    with pytest.raises(ValueError, match="judge"):
-        cli.build_scorers(["llm_matching"], '{"judge": "not-an-adapter"}')
+    with pytest.raises(ValueError):
+        cli.build_scorers(["llm_matching"], '{"unknown_knob": 1}')
 
     # LLMMatching does not shadow Scorer.batch_size (500).
     assert LLMMatching().batch_size == 500
@@ -688,7 +683,16 @@ def test_llm_matching_verdict_parser_cost_rubric_and_cli(tmp_path, capsys, monke
     rubric_file.write_text("FILE RUBRIC: follow description strictly.\n", encoding="utf-8")
     assert LLMMatching(rubric=rubric_file).rubric == "FILE RUBRIC: follow description strictly."
     assert LLMMatching(rubric=str(rubric_file)).rubric == "FILE RUBRIC: follow description strictly."
-    assert LLMJudge(rubric=rubric_file).rubric == "FILE RUBRIC: follow description strictly."
+    # Regression: a rubric file whose single-line text ends in `.md` must not be re-loaded as a path.
+    dotmd_file = tmp_path / "mentions_md.md"
+    dotmd_file.write_text("Grade per policy.md\n", encoding="utf-8")
+    lm_dotmd = LLMMatching(rubric=dotmd_file)
+    assert lm_dotmd.rubric == "Grade per policy.md"
+    assert lm_dotmd.judge_adapter().rubric == "Grade per policy.md"
+    # Regression: inline single-word rubric must not probe the working directory for a file of that name.
+    (tmp_path / "strict").write_text("SHOULD NOT BE LOADED", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    assert LLMMatching(rubric="strict").rubric == "strict"
     with pytest.raises(ValueError, match="does not exist"):
         LLMMatching(rubric=tmp_path / "missing.md")
     with pytest.raises(ValueError, match="does not exist"):
@@ -717,7 +721,7 @@ def test_llm_matching_verdict_parser_cost_rubric_and_cli(tmp_path, capsys, monke
     assert LLMJudge(base_url="https://api.openai.com/v1").missing_keys() == []
     assert LLMJudge(base_url="https://openrouter.ai/api/v1").missing_keys() == ["OPENROUTER_API_KEY"]
 
-    # Bring-your-own judge adapter: exhausted transient failure raises errors.Unscored via scorer.ask.
+    # Bring-your-own judge adapter via subclassing `judge_adapter()`: exhausted transient failure raises `errors.Unscored`.
     @dataclasses.dataclass(frozen=True)
     class FailingJudge(adapter.Adapter):
         name: ClassVar[str] = "failing_judge"
@@ -726,7 +730,12 @@ def test_llm_matching_verdict_parser_cost_rubric_and_cli(tmp_path, capsys, monke
         def call(self, items, *, timeout):
             raise errors.SystemFailed("rate limited", status=429)
 
-    lm_fail = LLMMatching(align="exact", judge=FailingJudge())
+    @dataclasses.dataclass(frozen=True)
+    class CustomLLMMatching(LLMMatching):
+        def judge_adapter(self) -> adapter.Adapter:
+            return FailingJudge()
+
+    lm_fail = CustomLLMMatching(align="exact")
     with pytest.raises(errors.Unscored, match="failing_judge"):
         lm_fail.score({"holdings": [{"currency": "USD", "issuer": "IBM"}]},
                       Gold({"holdings": [{"currency": "USD", "issuer": "International Business Machines"}]}, schema))
@@ -735,7 +744,6 @@ def test_llm_matching_verdict_parser_cost_rubric_and_cli(tmp_path, capsys, monke
 def test_row_embedder_truncation_batch_budget_and_http_400_retry(monkeypatch):
     import httpx
     import openai
-    from omni_extract_bench.scorers.field_matching import RowEmbedder
 
     # 1. Batch character budget splits long rows so total request tokens stay bounded.
     chunks = fm_mod._embed_chunks(["x" * 10_000 for _ in range(40)])
