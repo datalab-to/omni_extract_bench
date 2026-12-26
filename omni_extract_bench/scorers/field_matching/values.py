@@ -47,7 +47,8 @@ def _f_case(s: str) -> str:
 
 
 def _f_accents(s: str) -> str:
-    s = unicodedata.normalize("NFKD", s)
+    # Note: lower() again, because NFKD makes capitals of symbols that have no lowercase (TM from U+2122).
+    s = unicodedata.normalize("NFKD", s).lower()
     s = "".join(c for c in s
                 if not unicodedata.combining(c) and unicodedata.category(c) != "Cf")
     return s.replace("\u03bc", "u")

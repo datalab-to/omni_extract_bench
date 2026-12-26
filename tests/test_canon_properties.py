@@ -280,6 +280,28 @@ report(f"all {len(_WHY_CLAIMS)} examples promised in a step's `why` are true", n
 note("if this fails, the fold changed and the sentence a customer reads is now a lie.")
 note("fix the `why`, not the test.")
 
+_UNSTYLED_CAPITALS = [
+    ("trade mark sign",     "Acme™",                                  "AcmeTM"),
+    ("degree Celsius sign", "25℃",                                    "25°C"),
+    ("numero sign",         "№ 5",                                    "No 5"),
+    ("mathematical bold",   "\U0001d400\U0001d41c\U0001d426\U0001d41e",    "Acme"),
+]
+_unmatched = [(n, a, t) for n, a, b in _UNSTYLED_CAPITALS for t in (b, b.lower(), b.upper())
+              if canon_key(a) != canon_key(t)]
+report(f"all {len(_UNSTYLED_CAPITALS)} symbols that unstyle to capitals match the text typed out, "
+       "in any case", not _unmatched,
+       "; ".join(f"{n}: {a!r} -> {canon_key(a)!r} != {t!r} -> {canon_key(t)!r}"
+                 for n, a, t in _unmatched))
+note("NFKD turns ™ into TM and \U0001d400 into A after `case` has run, so `accents` lowercases too.")
+
+_styled = [c for c in map(chr, range(0x110000)) if _ud.normalize("NFKD", c) != c]
+_folded_upper = [c for c, k in ((c, str(canon_key(c))) for c in _styled)
+                 if not states_nothing(c) and k != k.lower()]
+report("no styled character in all of Unicode keys with a character lower() would still change",
+       not _folded_upper,
+       f"{len(_folded_upper)} do, e.g. {[(c, canon_key(c)) for c in _folded_upper[:6]]}")
+note("the search above stops at 0x2FFF and skips letters and symbols; this one does not.")
+
 import random as _rnd_mod                                              # noqa: E402
 _r = _rnd_mod.Random(5)
 _ALPHA = "[]()0123456789abz .,-'\"/%$\u2022\u00b5\u00bd"
